@@ -6,7 +6,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo [1/4] Installing build dependencies (pyinstaller, pillow) ...
-python -m pip install --disable-pip-version-check -q pyinstaller pillow PyQt6
+python -m pip install --disable-pip-version-check -q pyinstaller pillow PyQt6 pywin32
 if errorlevel 1 goto :fail
 
 echo [2/4] Generating application icon ...

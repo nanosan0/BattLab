@@ -595,8 +595,7 @@ class VirtualBattery(BatteryProvider):
 
     * 初始 100%，满充 54 Wh / 设计 60 Wh（健康度 90%），循环 186 次
     * 放电功率 = 基础功耗 + CPU 占用率 × 增量（约 5 W ~ 27 W）
-    * 时间 60× 加速：Reading.ts 走虚拟时钟（owns_ts=True），
-      几分钟真实时间就能跑完一次“数小时”的续航测试
+    * 按真实时间 1:1 放电（不加速），与真实电池放电节奏一致
     数据全部是模拟值，仅用于体验流程 / 演示，不代表任何真实电池。
     """
 
@@ -608,7 +607,7 @@ class VirtualBattery(BatteryProvider):
     CYCLE_COUNT = 186
     BASE_W = 5.0            # CPU 几乎空闲时的整机功耗
     MAX_W = 27.0            # CPU 满载时的整机功耗
-    SPEED = 60.0            # 虚拟时间倍率：1 秒真实时间 = 60 秒虚拟时间
+    SPEED = 1.0             # 时间倍率：1 秒真实时间 = 1 秒虚拟时间（不加速）
 
     def __init__(self, start_percent: float = 100.0) -> None:
         self._lock = threading.Lock()

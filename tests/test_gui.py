@@ -2,6 +2,7 @@
 
 不启动浏览器窗口：用假数据源直接验证后端逻辑。
 """
+import functools
 import json
 import sys
 import tempfile
@@ -19,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 from battlab import gui
 from battlab.readings import Reading
+from battlab.scenario import ScenarioLoad
 
 
 class FakeProvider:
@@ -172,6 +174,53 @@ class TestTestFlow(unittest.TestCase):
                 self.assertEqual(api.test["result"]["stop_status"], "interrupted")
 
 
+class TestLowBatteryStop(unittest.TestCase):
+    def test_normalize_low_battery_stop(self):
+        c = gui.GuiApi._normalize_config({"profile": "idle", "stop_at": 10})
+        self.assertTrue(c["low_batt_stop"])
+        for prof in ("sim", "real", "real_web", "office"):
+            c = gui.GuiApi._normalize_config({"profile": prof, "low_batt_stop": False})
+            self.assertIs(c["low_batt_stop"], False, prof)
+        c = gui.GuiApi._normalize_config({"profile": "office", "low_batt_stop": "false"})
+        self.assertIs(c["low_batt_stop"], False)
+        c = gui.GuiApi._normalize_config({"profile": "office", "low_batt_stop": "1"})
+        self.assertIs(c["low_batt_stop"], True)
+
+    def test_disabled_runs_until_empty(self):
+        fake = FakeProvider(start=8.0, step=2.0)     # 8 → 6 → 4 → 2 → 0
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5,
+                                    "low_batt_stop": False, "name": "关闭低电量停止"})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=15)
+                self.assertEqual(api.test["status"], "done")
+                res = api.test["result"]
+                self.assertEqual(res["stop_status"], "completed")
+                self.assertIn("耗尽", res["stop_reason"])
+                self.assertIs(api.live()["test"]["low_batt_stop"], False)
+                self.assertTrue(any("低电量自动停止已关闭" in ln for ln in api.test["log"]))
+                rd = Path(tmp) / res["run_id"]
+                meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
+                self.assertIs(meta["low_batt_stop"], False)
+                html = (rd / "report.html").read_text(encoding="utf-8")
+                self.assertIn("未启用低电量自动停止", html)
+
+    def test_enabled_stops_at_threshold(self):
+        fake = FakeProvider(start=8.0, step=2.0)     # 8 → 6 → 4（≤5 停）
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=15)
+                res = api.test["result"]
+                self.assertEqual(res["stop_status"], "completed")
+                self.assertIn("电量已降至", res["stop_reason"])
+                self.assertIs(api.live()["test"]["low_batt_stop"], True)
+
+
 class TestReportsAndSafety(unittest.TestCase):
     def test_path_traversal_rejected(self):
         api = make_api(NoBatteryProvider())
@@ -270,6 +319,90 @@ class TestVirtualBatteryMode(unittest.TestCase):
                 self.assertEqual(api.test_reset()["ok"], True)
                 self.assertEqual(api.test["status"], "idle")
                 self.assertAlmostEqual(api.live()["battery"]["percent"], 100.0, places=0)
+
+
+class TestSimMode(unittest.TestCase):
+    def test_normalize_sim_config(self):
+        api = make_api(NoBatteryProvider())
+        norm = api._normalize_config
+        c = norm({"profile": "sim"})
+        self.assertEqual(c["profile"], "sim")
+        self.assertEqual(c["gfx"], "auto")
+        self.assertEqual(c["gfx_level"], "scenario")
+        self.assertAlmostEqual(c["round_minutes"], 13.0)
+        self.assertIn("办公生产力", c["sim_brief"])
+        self.assertIn("随场景切换", c["gfx_desc"])
+        c2 = norm({"profile": "sim", "round_minutes": 0.5, "gfx": "off"})
+        self.assertAlmostEqual(c2["round_minutes"], 0.5)
+        self.assertEqual(c2["gfx_level"], "scenario")   # 仿真模式忽略手动 gfx
+
+    def test_sim_flow(self):
+        fake = FakeProvider(start=100.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                with mock.patch.object(gui, "ScenarioLoad", functools.partial(ScenarioLoad, enable_gfx=False)):
+                    r = api.test_start({"profile": "sim", "round_minutes": 0.04,
+                                        "interval": 1, "stop_at": 92})
+                    self.assertTrue(r["ok"], r)
+                    api.test["thread"].join(timeout=25)
+
+                self.assertEqual(api.test["status"], "done")
+                res = api.test["result"]
+                self.assertEqual(res["stop_status"], "completed")
+                self.assertTrue(res["summary"]["ok"], res["summary"])
+
+                run_dir = Path(tmp) / res["run_id"]
+                for name in ("rounds.csv", "meta.json", "summary.json", "report.html"):
+                    self.assertTrue((run_dir / name).exists(), name)
+
+                summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+                keys = [s["key"] for s in summary["scenarios"]]
+                self.assertGreaterEqual(len(keys), 2)
+                self.assertIn("office", keys)
+                self.assertIn("web", keys)
+
+                meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["gfx"], "scenario")
+                self.assertIn("随场景切换", meta["gfx_desc"])
+                self.assertAlmostEqual(meta["sim"]["round_minutes"], 0.04)
+                self.assertGreaterEqual(meta["sim"]["rounds"], 1)
+                self.assertEqual(len(meta["sim"]["schedule"]), 4)
+
+                rounds_csv = (run_dir / "rounds.csv").read_text(encoding="utf-8").strip().splitlines()
+                self.assertGreaterEqual(len(rounds_csv), 3)
+                self.assertIn("scenario", rounds_csv[0])
+
+                html = (run_dir / "report.html").read_text(encoding="utf-8")
+                self.assertIn("仿真场景统计", html)
+                self.assertIn("办公生产力", html)
+
+                log = "\n".join(api.test["log"])
+                self.assertIn("仿真运行模式", log)
+                self.assertIn("第 1 轮", log)
+                self.assertIn("图形负载", log)
+
+                # 复位清空 sim 状态
+                self.assertTrue(api.test_reset()["ok"])
+                self.assertIsNone(api.test["sim"])
+
+    def test_sim_state_visible_while_running(self):
+        fake = FakeProvider(start=100.0, step=0.01)   # 几乎不掉电，靠手动停
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                with mock.patch.object(gui, "ScenarioLoad", functools.partial(ScenarioLoad, enable_gfx=False)):
+                    r = api.test_start({"profile": "sim", "round_minutes": 0.05, "interval": 1, "stop_at": 5})
+                    self.assertTrue(r["ok"], r)
+                    time.sleep(1.4)
+                    sim = api.live()["test"]["sim"]
+                    self.assertIsNotNone(sim)
+                    self.assertIn("label", sim)
+                    self.assertEqual(sim["count"], 4)
+                    self.assertGreaterEqual(sim["index"], 1)
+                    api.test_stop()
+                    api.test["thread"].join(timeout=25)
+                    self.assertEqual(api.test["result"]["stop_status"], "interrupted")
 
 
 class TestGfxConfig(unittest.TestCase):

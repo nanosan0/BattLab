@@ -101,6 +101,21 @@ class TestTestFlow(unittest.TestCase):
             self.assertEqual(code2, 0)
             self.assertIn("预计续航", out2)
 
+    def test_no_low_battery_stop_runs_to_empty(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                                  "--no-low-batt-stop", "--out", tmp])
+            self.assertEqual(code, 0, out)
+            self.assertIn("低电量自动停止已关闭", out)
+            self.assertIn("电量已耗尽", out)
+            d = sorted(Path(tmp).iterdir())[0]
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            self.assertIs(meta["low_batt_stop"], False)
+            html = (d / "report.html").read_text(encoding="utf-8")
+            self.assertIn("未启用低电量自动停止", html)
+
     def test_rejects_when_ac_online(self):
         fake = FakeProvider(ac=True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,9 +134,12 @@ class TestTestFlow(unittest.TestCase):
 
     def test_virtual_battery_test_without_real_battery(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
+            # 测试用：临时提高虚拟电池放电倍率，让测试快速结束（生产环境按真实时间 1:1）
+            from battlab.providers import VirtualBattery
+            with mock.patch.object(VirtualBattery, "SPEED", 800.0), \
+                    mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
                 code, out = _run(["test", "--profile", "office", "--virtual-battery",
-                                  "--virtual-speed", "800", "-i", "0.1",
+                                  "-i", "0.1",
                                   "--stop-at", "80", "--out", tmp, "--gfx", "off",
                                   "--name", "虚拟电池集成测试"])
             self.assertEqual(code, 0, out)
@@ -132,7 +150,6 @@ class TestTestFlow(unittest.TestCase):
             rd = dirs[0]
             meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
             self.assertTrue(meta["simulated"])
-            self.assertEqual(meta["virtual_speed"], 800.0)
             self.assertEqual(meta["gfx"], "off")
             self.assertIn("图形负载", out)
             html = (rd / "report.html").read_text(encoding="utf-8")
@@ -159,6 +176,30 @@ class TestTestFlow(unittest.TestCase):
                 code, out = _run(["test", "--profile", "idle", "--out", tmp, "--min-start", "90"])
         self.assertEqual(code, 2)
         self.assertIn("低于", out)
+
+
+class TestSimCLI(unittest.TestCase):
+    def test_sim_profile_flow(self):
+        fake = FakeProvider()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["test", "--profile", "sim", "--sim-minutes", "0.04", "-i", "1",
+                                  "--stop-at", "92", "--gfx", "off", "--out", tmp])
+            self.assertEqual(code, 0, out)
+            self.assertIn("仿真", out)
+            self.assertIn("场景轮换", out)
+            self.assertIn("仿真场景统计", out)
+            d = [p for p in Path(tmp).iterdir() if p.is_dir()][0]
+            for name in ("rounds.csv", "meta.json", "summary.json", "report.html"):
+                self.assertTrue((d / name).exists(), name)
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["gfx"], "scenario")
+            self.assertEqual(len(meta["sim"]["schedule"]), 4)
+            summary = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(summary["scenarios"]), 2)
+            html = (d / "report.html").read_text(encoding="utf-8")
+            self.assertIn("仿真场景统计", html)
+            self.assertIn("办公生产力", html)
 
 
 class TestOtherCommands(unittest.TestCase):

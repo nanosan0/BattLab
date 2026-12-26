@@ -297,7 +297,7 @@ class TestVirtualBattery(unittest.TestCase):
         v._last_real -= 5.0                 # 模拟过去 5 秒真实时间
         r1 = v.read()
         self.assertLess(r1.percent, r0.percent)   # 电量下降
-        self.assertGreater(r1.percent, 85.0)      # 60× 加速下 5 秒约掉 1%~3%
+        self.assertGreater(r1.percent, 99.0)      # 真实时间 1:1 放电，5 秒掉约 0.05%
         self.assertAlmostEqual(r1.ts - r0.ts, 5.0 * v.SPEED, places=3)
         self.assertGreater(r1.remaining_wh, 0.0)
         self.assertAlmostEqual(r1.remaining_wh, 54.0 * r1.percent / 100.0, places=2)
@@ -316,8 +316,12 @@ class TestVirtualBattery(unittest.TestCase):
 
     def test_drain_to_empty_is_clamped(self):
         v = VirtualBattery(start_percent=1.0)
-        v._last_real -= 5.0
-        r = v.read()
+        # SPEED=1（不加速），单次 read 的 dt 被钳制在 5 秒内，需多次采样累积放空
+        for _ in range(300):
+            v._last_real -= 5.0
+            r = v.read()
+            if r.percent <= 0.0:
+                break
         self.assertEqual(r.percent, 0.0)
         self.assertGreaterEqual(r.remaining_wh, 0.0)
         self.assertTrue(r.discharging)

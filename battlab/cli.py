@@ -24,6 +24,13 @@ from . import __version__
 from .analyzer import analyze
 from .demo import make_demo_readings
 from .gfx import gfx_desc
+from .real import (
+    REAL_INFO, REAL_LABEL, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, make_real_load,
+)
+from .scenario import (
+    DEFAULT_ROUND_MINUTES, SIM_LABEL, SIM_PROFILE, RealScenarioLoad, ScenarioLoad, ScenarioTracker,
+    real_scenario_brief, real_segment_line, scenario_brief, segment_line,
+)
 from .monitor import (
     KeepAwake, Recorder, host_summary, load_meta, save_summary,
     set_brightness, write_meta,
@@ -138,6 +145,15 @@ def _print_summary(summary: Dict[str, Any], report_path=None) -> None:
             print(f"  循环次数      {bt['cycle_count']}")
         for note in summary.get("notes", []):
             print(f"  ! {note}")
+        scen = summary.get("scenarios") or []
+        if scen:
+            print("  仿真场景统计（按场景累计）")
+            for sc in scen:
+                print(f"    · {str(sc.get('label') or sc.get('key') or '—'):<8}"
+                      f" {int(sc.get('segments') or 0)} 段 ·"
+                      f" {num((sc.get('total_s') or 0.0) / 60.0, 1, ' 分钟')} ·"
+                      f" 平均 {num(sc.get('avg_power_w'), 1, 'W')} ·"
+                      f" 耗电 {num(sc.get('drop_percent'), 1, '%')}")
     else:
         print(f"  无法分析：{summary.get('reason')}")
         for note in summary.get("notes", []):
@@ -270,8 +286,6 @@ def cmd_monitor(args: argparse.Namespace) -> int:
 def cmd_test(args: argparse.Namespace) -> int:
     virtual = bool(getattr(args, "virtual_battery", False))
     provider = VirtualBattery() if virtual else create_provider()
-    if virtual and getattr(args, "virtual_speed", None):
-        provider.SPEED = max(1.0, float(args.virtual_speed))
     first = provider.read()
 
     if not first.present:
@@ -287,8 +301,47 @@ def cmd_test(args: argparse.Namespace) -> int:
         return 2
 
     profile = args.profile
-    label = PROFILES[profile]["label"] if profile in PROFILES else "自定义"
-    load = LoadGenerator(profile, args.threads, args.duty, gfx=getattr(args, "gfx", None))
+    sim = profile == SIM_PROFILE
+    real_mixed = profile == REAL_PROFILE
+    real_single = profile in REAL_SINGLE_PROFILES
+    tracked = sim or real_mixed
+    real_clock = (real_mixed or real_single)      # 真实负载按真实墙钟计时
+    low_batt_stop = bool(getattr(args, "low_batt_stop", True))
+    rm = getattr(args, "sim_minutes", None)
+    real_kind: Optional[str] = None
+    web_url = getattr(args, "web_url", None)
+    video_url = getattr(args, "video_url", None)
+
+    if sim:
+        label = SIM_LABEL
+        load: Any = ScenarioLoad(float(rm) if rm else DEFAULT_ROUND_MINUTES)
+    elif real_mixed:
+        label = REAL_LABEL
+        load = RealScenarioLoad(
+            float(rm) if rm else DEFAULT_ROUND_MINUTES,
+            web_url=web_url or None, video_url=video_url or None,
+        )
+    elif real_single:
+        real_kind = REAL_SINGLE_PROFILES[profile]
+        label = REAL_PROFILES[profile]["label"]
+        kwargs: Dict[str, Any] = {}
+        if real_kind == "net":
+            nd = getattr(args, "net_down", None)
+            nu = getattr(args, "net_up", None)
+            if nd is not None:
+                kwargs["download_mbps"] = max(0.0, float(nd))
+            if nu is not None:
+                kwargs["upload_mbps"] = max(0.0, float(nu))
+        elif real_kind == "web" and web_url:
+            kwargs["url"] = web_url
+        elif real_kind == "video" and video_url:
+            kwargs["url"] = video_url
+        load = make_real_load(real_kind, **kwargs)
+    else:
+        label = PROFILES[profile]["label"] if profile in PROFILES else "自定义"
+        load = LoadGenerator(profile, args.threads, args.duty, gfx=getattr(args, "gfx", None))
+    tracker = ScenarioTracker() if tracked else None
+
     run_dir = Path(args.out) / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{profile}"
     k = 1
     while run_dir.exists():
@@ -297,10 +350,27 @@ def cmd_test(args: argparse.Namespace) -> int:
 
     started = time.time()
     st = provider.static_info()
+    mode = "sim" if sim else ("real" if (real_mixed or real_single) else "synthetic")
+    if sim:
+        default_name = "混合日常场景仿真续航测试"
+        gfx_meta = {"gfx": "scenario",
+                    "gfx_desc": f"随场景切换（{scenario_brief(load.round_minutes)}）"}
+    elif real_mixed:
+        default_name = "混合日常场景真实负载续航测试"
+        gfx_meta = {"gfx": "real",
+                    "gfx_desc": f"随场景切换（{real_scenario_brief(load.round_minutes)}）"}
+    elif real_single:
+        default_name = f"{label}续航测试"
+        gfx_meta = {"gfx": "real", "gfx_desc": REAL_INFO[real_kind]["desc"]}
+    else:
+        default_name = f"{label}负载续航测试"
+        gfx_meta = {"gfx": load.gfx_level, "gfx_desc": gfx_desc(load.gfx_level)}
     meta: Dict[str, Any] = {
-        "name": args.name or f"{label}负载续航测试" + ("（虚拟电池）" if virtual else ""),
+        "name": args.name or default_name + ("（虚拟电池）" if virtual else ""),
         "profile": profile,
         "profile_label": label,
+        "mode": mode,
+        "low_batt_stop": low_batt_stop,
         "note": args.note or "",
         "interval": args.interval,
         "started_at": started,
@@ -318,26 +388,64 @@ def cmd_test(args: argparse.Namespace) -> int:
         "design_wh": st.get("design_wh"),
         "full_charge_wh": st.get("full_charge_wh"),
         "static": st,
-        "gfx": load.gfx_level,
-        "gfx_desc": gfx_desc(load.gfx_level),
         "source": "cli-virtual" if virtual else "cli",
         "simulated": bool(virtual),
+        **gfx_meta,
     }
-    if virtual:
-        meta["virtual_speed"] = provider.SPEED
+    if sim:
+        meta["sim"] = {
+            "round_minutes": load.round_minutes,
+            "brief": scenario_brief(load.round_minutes),
+            "schedule": [
+                {"key": s["key"], "label": s["label"], "minutes": s["minutes"],
+                 "gfx": s["gfx"], "seconds": s["seconds"]}
+                for s in load.segments
+            ],
+            "rounds": 0,
+        }
+    elif real_mixed:
+        meta["sim"] = {
+            "mode": "real",
+            "round_minutes": load.round_minutes,
+            "brief": real_scenario_brief(load.round_minutes),
+            "schedule": [
+                {"key": s["key"], "label": s["label"], "minutes": s["minutes"],
+                 "real": s["real"], "real_label": REAL_INFO.get(str(s["real"]), {}).get("label", ""),
+                 "seconds": s["seconds"]}
+                for s in load.segments
+            ],
+            "rounds": 0,
+        }
+    elif real_single:
+        meta["real"] = {"kind": real_kind, "label": REAL_INFO[real_kind]["label"],
+                        "desc": REAL_INFO[real_kind]["desc"]}
 
     print(f"BattLab {__version__} · 续航测试")
     print(LINE)
     if virtual:
-        print(f"  虚拟电池   已跳过电池检测 · 模拟数据 · {provider.SPEED:g}× 加速（不代表真实电池）")
-    print(f"  负载档位   {label} — {PROFILES.get(profile, {}).get('desc', '自定义负载')}")
-    print(f"  图形负载   {load.gfx_desc}")
+        print("  虚拟电池   已跳过电池检测 · 模拟数据 · 按真实时间放电（不代表真实电池）")
+    if sim:
+        print(f"  负载档位   {label} — 按轮次自动切换场景（CPU + 图形负载）")
+        print(f"  场景轮换   {scenario_brief(load.round_minutes)}")
+    elif real_mixed:
+        print(f"  负载档位   {label} — 按轮次切换真实应用负载")
+        print(f"  场景轮换   {real_scenario_brief(load.round_minutes)}")
+    elif real_single:
+        print(f"  真实负载   {label} — {REAL_INFO[real_kind]['desc']}")
+    else:
+        print(f"  负载档位   {label} — {PROFILES.get(profile, {}).get('desc', '自定义负载')}")
+        print(f"  图形负载   {load.gfx_desc}")
     print(f"  采样间隔   {args.interval} 秒")
-    print(f"  停止条件   电量 ≤ {args.stop_at}%  或  {args.max_hours} 小时")
+    if low_batt_stop:
+        print(f"  停止条件   电量 ≤ {args.stop_at}%  或  {args.max_hours} 小时")
+    else:
+        print(f"  停止条件   低电量自动停止已关闭（测到手动停止 / 电量耗尽）  或  {args.max_hours} 小时")
     print(f"  初始电量   {first.percent:.1f}%   初始功率 {num(first.power_w, 1, 'W')}")
     print(LINE)
     if virtual:
-        print(f"  [虚拟电池] 未使用真实电池，电量与功率为模拟值；时间轴 {provider.SPEED:g}× 加速，仅用于体验完整流程。")
+        print("  [虚拟电池] 未使用真实电池，电量与功率为模拟值；按真实时间放电，仅用于体验完整流程。")
+    elif mode == "real":
+        print("  [真实负载] 会打开对应的真实应用 / 视频 / 网络流量，停止测试后自动关闭并清理。")
     else:
         print("  请断开电源适配器；保持屏幕亮度、Wi-Fi、后台程序不变。")
     print("  测试中请勿合盖或运行其它大负载程序；按 Ctrl+C 可提前结束并生成报告。")
@@ -347,48 +455,118 @@ def cmd_test(args: argparse.Namespace) -> int:
     print(LINE)
 
     rec = Recorder(run_dir, provider, args.interval).open()
+    if tracked and tracker is not None:
+        tracker.csv_path = run_dir / "rounds.csv"
     write_meta(run_dir, meta)
 
     status = "completed"
     stop_reason = ""
     tty = sys.stdout.isatty()
+    dirty = False
     eta = _EtaEstimator()
     idx = 0
+    last_ts: Optional[float] = None
+    last_detail: Optional[str] = None
+    last_active = False
 
     try:
         with KeepAwake():
             load.start()
-            meta["gfx_active"] = bool(load.gfx_active)
-            if load.gfx is not None and load.gfx.renderer:
-                meta["gfx_renderer"] = load.gfx.renderer
+            if tracked:
+                meta["gfx_active"] = bool(load.gfx_active)
+                if load.gfx_renderer:
+                    meta["gfx_renderer"] = load.gfx_renderer
+            elif real_single:
+                meta["real_active"] = bool(getattr(load, "active", False))
+            else:
+                meta["gfx_active"] = bool(load.gfx_active)
+                if load.gfx is not None and load.gfx.renderer:
+                    meta["gfx_renderer"] = load.gfx.renderer
             write_meta(run_dir, meta)
-            if load.gfx_level != "off" and not load.gfx_active:
+            if sim:
+                print(f"  初始场景   {segment_line(load.current, load.round, load.index + 1, len(load.segments))}")
+                if load.error:
+                    print(f"  ! 图形负载不可用（{load.error}），已降级为仅 CPU 负载")
+            elif real_mixed:
+                print(f"  初始场景   {real_segment_line(load.current, load.round, load.index + 1, len(load.segments))}")
+                if load.fallback_reason:
+                    print(f"  ! {load.fallback_reason}")
+                else:
+                    print(f"  真实负载   {load.detail}")
+            elif real_single:
+                if load.error:
+                    print(f"  ! 真实负载不可用：{load.error}")
+                    print("  测试终止：请检查对应环境（Office / Edge / 网络 / 视频资源），或改用其它场景。")
+                    return 2
+                print(f"  真实负载   {load.detail}")
+            elif load.gfx_level != "off" and not load.gfx_active:
                 err = getattr(load.gfx, "error", None) if load.gfx is not None else None
                 print(f"  图形负载不可用（{err or '未知原因'}），已跳过")
             try:
                 t0_ts: Optional[float] = None
+                seg = load.current if tracked else None
+                seg_t0: Optional[float] = None
                 while True:
                     r = rec.sample()
+                    sample_ts = time.time() if real_clock else r.ts
+                    last_ts = sample_ts
                     if t0_ts is None:
-                        t0_ts = r.ts
-                    elapsed = max(0.0, r.ts - t0_ts)   # 虚拟电池为加速后的模拟时间
+                        t0_ts = sample_ts
+                        if tracked and tracker is not None and seg is not None:
+                            seg_t0 = sample_ts
+                            tracker.begin(load.round, load.index + 1, len(load.segments), seg, sample_ts, 0.0)
+                    elapsed = max(0.0, sample_ts - t0_ts)   # 虚拟电池为模拟时间（真实模式用墙钟）
+                    if real_single or real_mixed:
+                        last_detail = getattr(load, "detail", "")
+                        last_active = bool(getattr(load, "active", False))
+
+                    # ---- 仿真 / 真实混合：段计时 / 场景轮换 ----
+                    if tracked and tracker is not None and seg is not None and seg_t0 is not None:
+                        tracker.sample(r)
+                        seg_elapsed = max(0.0, sample_ts - seg_t0)
+                        if seg_elapsed >= float(seg["seconds"]):
+                            tracker.end_segment(sample_ts)
+                            seg = load.next_segment()
+                            seg_t0 = sample_ts
+                            tracker.begin(load.round, load.index + 1, len(load.segments), seg, sample_ts, elapsed)
+                            if tty and dirty:
+                                sys.stdout.write("\n")
+                                dirty = False
+                            if sim:
+                                print("  " + segment_line(seg, load.round, load.index + 1, len(load.segments)))
+                            else:
+                                print("  " + real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
+                                if load.fallback_reason:
+                                    print(f"  ! {load.fallback_reason}")
+                                else:
+                                    print(f"  真实负载   {load.detail}")
 
                     # ---- 终止判断 ----
                     if not args.force and r.ac_online is True and elapsed > 3:
                         status, stop_reason = "aborted", "检测到电源接入，测试中断"
                         break
-                    if r.percent is not None and r.percent <= args.stop_at:
+                    if low_batt_stop and r.percent is not None and r.percent <= args.stop_at:
                         status, stop_reason = "completed", f"电量已降至 {r.percent:.1f}%（≤ {args.stop_at}%）"
+                        break
+                    if not low_batt_stop and r.percent is not None and r.percent <= 0.05:
+                        status, stop_reason = "completed", "电量已耗尽（0%）"
                         break
                     if elapsed >= args.max_hours * 3600:
                         status, stop_reason = "timeout", f"达到最长测试时长 {args.max_hours} 小时"
                         break
 
                     # ---- 进度显示 ----
-                    line = f"[{fmt_duration(elapsed)}] " + _live_line(r, eta.update(r))
+                    extra = ""
+                    if real_single:
+                        extra = f" · {getattr(load, 'detail', '')}"
+                    elif real_mixed and seg is not None:
+                        extra = (f" · 第 {load.round} 轮 {load.index + 1}/{len(load.segments)} {seg['label']}"
+                                 f" · {getattr(load, 'detail', '')}")
+                    line = f"[{fmt_duration(elapsed)}] " + _live_line(r, eta.update(r)) + extra
                     if tty:
                         sys.stdout.write("\r" + _pad(line))
                         sys.stdout.flush()
+                        dirty = True
                     elif idx % 12 == 0:
                         print(line)
                     idx += 1
@@ -403,10 +581,22 @@ def cmd_test(args: argparse.Namespace) -> int:
             print()
 
     # ---- 收尾：分析 + 报告 ----
+    scen_stats = None
+    if tracked and tracker is not None:
+        tracker.end_segment(last_ts if last_ts is not None else time.time())
+        meta["sim"]["rounds"] = load.round
+        meta["sim"]["segments"] = len(tracker.records)
+        scen_stats = tracker.stats()
+    if real_single:
+        if isinstance(meta.get("real"), dict):
+            meta["real"]["detail"] = last_detail or getattr(load, "detail", "")
+        meta["real_active"] = bool(last_active)
     readings = read_csv(rec.csv_path)
     summary = analyze(readings, meta)
     summary["status"] = status
     summary["stop_reason"] = stop_reason
+    if scen_stats:
+        summary["scenarios"] = scen_stats
     meta["status"] = status
     meta["stop_reason"] = stop_reason
     meta["ended_at"] = time.time()
@@ -421,6 +611,8 @@ def cmd_test(args: argparse.Namespace) -> int:
     _print_summary(summary, report_path)
     if virtual:
         print("  ! 本报告由虚拟电池（模拟数据）生成，不代表任何真实设备的电池表现。")
+    if mode == "real":
+        print("  ! 真实应用负载会随软件版本 / 系统环境略有差异；与合成负载的结果不完全可比。")
     if args.open:
         _open_file(report_path)
     return 0
@@ -526,6 +718,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  设计容量     {num(st.get('design_wh'), 2, 'Wh')}")
     print(f"  循环次数     {st.get('cycle_count') if st.get('cycle_count') is not None else '—'}")
     print(LINE)
+    try:
+        from .real import probe_real
+        pr = probe_real()
+        print("  真实应用负载（--profile real / real_video / real_web / real_office / real_net）")
+        for k in ("video", "web", "office", "net"):
+            v = pr.get(k) or {}
+            ok = bool(v.get("available"))
+            extra = "" if ok else f"（{v.get('reason')}）"
+            print(f"    {'可用' if ok else '不可用'}  {v.get('label', k)}{extra}")
+        print(LINE)
+    except Exception:
+        pass
 
     if platform.system() == "Windows" and not (args.quiet):
         print("  说明：Windows 下电量/功率来自 powrprof，设计容量/循环次数/温度来自 WMI，")
@@ -546,8 +750,9 @@ def build_parser() -> argparse.ArgumentParser:
             "示例：\n"
             f"  {h} info                     查看电池健康度与实时状态\n"
             f"  {h} monitor -i 2             实时监控\n"
-            f"  {h} test --profile office    跑一次办公负载续航测试\n"
-            f"  {h} test --profile heavy --stop-at 10\n"
+            f"  {h} test --profile real      真实应用混合负载（Office/浏览器/视频/网络）\n"
+            f"  {h} test --profile real_web --web-url https://www.bilibili.com/\n"
+            f"  {h} test --profile real_video --video-url https://www.bilibili.com/video/BV...\n"
             f"  {h} report runs/20261226-143000-office\n"
             f"  {h} demo                     用模拟数据预览报告\n"
         ),
@@ -565,16 +770,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-d", "--duration", type=float, default=0, help="持续秒数，0 表示直到 Ctrl+C")
     p.add_argument("--csv", help="同时把采样保存为 CSV")
     p.add_argument("--virtual-battery", "--skip-battery-check", action="store_true", dest="virtual_battery",
-                   help="跳过电池检测：用虚拟电池（模拟数据，60× 加速）体验监控/测试")
+                   help="跳过电池检测：用虚拟电池（模拟数据，按真实时间放电）体验监控/测试")
     p.set_defaults(func=cmd_monitor)
 
     # test
     p = sub.add_parser("test", help="进行续航测试并生成报告")
-    p.add_argument("-p", "--profile", default="office",
-                   choices=["idle", "light", "office", "heavy", "custom"],
-                   help="负载档位（默认 office）")
+    p.add_argument("-p", "--profile", default="real",
+                   choices=["idle", "light", "office", "heavy", "custom", "sim",
+                            "real", "real_video", "real_web", "real_office", "real_net"],
+                   help="负载档位（默认 real）；sim = 仿真运行（合成负载轮换）；"
+                        "real = 真实应用混合（Office/浏览器/视频/网络）；"
+                        "real_video / real_web / real_office / real_net = 单项真实负载")
+    p.add_argument("--web-url", default=None,
+                   help="自定义浏览网址（仅 real / real_web，默认 B 站主页）")
+    p.add_argument("--video-url", default=None,
+                   help="自定义视频地址（仅 real / real_video，默认 B 站视频）")
     p.add_argument("-i", "--interval", type=float, default=5.0, help="采样间隔秒数（默认 5）")
-    p.add_argument("--stop-at", type=float, default=5.0, help="电量降到该百分比时停止（默认 5）")
+    p.add_argument("--stop-at", type=float, default=5.0,
+                   help="电量降到该百分比时停止（默认 5；加 --no-low-batt-stop 时忽略）")
+    p.add_argument("--no-low-batt-stop", dest="low_batt_stop", action="store_false",
+                   help="关闭低电量自动停止：忽略 --stop-at，持续到手动停止 / 电量耗尽（0%%）/ 最长时长")
     p.add_argument("--max-hours", type=float, default=12.0, help="最长测试时长，小时（默认 12）")
     p.add_argument("--min-start", type=float, default=0.0, help="要求的最低起始电量（默认 0，即不限制）")
     p.add_argument("--threads", type=int, default=None, help="自定义负载线程数（覆盖档位默认值）")
@@ -585,11 +800,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--out", default="runs", help="输出目录（默认 runs）")
     p.add_argument("--force", action="store_true", help="忽略“已接通电源”检查")
     p.add_argument("--virtual-battery", "--skip-battery-check", action="store_true", dest="virtual_battery",
-                   help="跳过电池检测：用虚拟电池（模拟数据）跑通完整测试流程")
-    p.add_argument("--virtual-speed", type=float, default=None, metavar="N",
-                   help="虚拟电池时间加速倍率（默认 60，配合 --virtual-battery）")
+                   help="跳过电池检测：用虚拟电池（模拟数据，按真实时间放电）跑通完整测试流程")
     p.add_argument("--gfx", choices=["off", "light", "medium", "heavy"], default=None,
                    help="图形 / GPU 负载档位（默认随场景：idle→关闭、light→轻度、office→中度、heavy→重度）")
+    p.add_argument("--sim-minutes", type=float, default=None, metavar="M",
+                   help="仿真 / 真实混合模式（--profile sim / real）每轮时长，分钟（默认 13，按 4:3:4:2 分给 4 个场景）")
+    p.add_argument("--net-down", type=float, default=None, metavar="MBPS",
+                   help="真实网络负载下载限速 Mbps（默认 25；0 = 不限速，配合 --profile real_net）")
+    p.add_argument("--net-up", type=float, default=None, metavar="MBPS",
+                   help="真实网络负载上传限速 Mbps（默认 5；0 = 不限速，配合 --profile real_net）")
     p.add_argument("--open", action="store_true", help="结束后自动打开报告")
     p.set_defaults(func=cmd_test)
 
@@ -619,12 +838,13 @@ _MENU = """
   ──────────────────────────────────────────────
    1  查看电池信息（健康度 / 容量 / 状态）
    2  实时监控电量与功耗
-   3  续航测试 · 办公负载
-   4  续航测试 · 重度负载
-   5  续航测试 · 空闲负载
-   6  预览报告（模拟数据，不需要电池）
-   7  环境自检
-   8  虚拟电池续航测试（跳过电池检测，模拟数据，无电池可用，约 3 分钟）
+   3  真实应用混合场景（Office / 浏览器 / 视频 / 网络）
+   4  真实视频 · 浏览器播放
+   5  真实浏览器 · 网页滑动浏览
+   6  真实 Office · 自动化
+   7  真实网络 · 下载 / 上传流量
+   8  预览报告（模拟数据，不需要电池）
+   9  环境自检
    0  退出
 """
 
@@ -653,7 +873,7 @@ def interactive_menu() -> int:
     while True:
         print(_MENU)
         try:
-            choice = input("  请选择 [0-8]: ").strip()
+            choice = input("  请选择 [0-9]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
@@ -663,16 +883,17 @@ def interactive_menu() -> int:
         routes = {
             "1": ["info"],
             "2": ["monitor", "-i", "2"],
-            "3": ["test", "--profile", "office"],
-            "4": ["test", "--profile", "heavy"],
-            "5": ["test", "--profile", "idle"],
-            "6": ["demo", "--open"],
-            "7": ["doctor"],
-            "8": ["test", "--profile", "office", "--virtual-battery"],
+            "3": ["test", "--profile", "real"],
+            "4": ["test", "--profile", "real_video"],
+            "5": ["test", "--profile", "real_web"],
+            "6": ["test", "--profile", "real_office"],
+            "7": ["test", "--profile", "real_net"],
+            "8": ["demo", "--open"],
+            "9": ["doctor"],
         }
         argv = routes.get(choice)
         if not argv:
-            print("  无效选择，请输入 0-8 的数字。")
+            print("  无效选择，请输入 0-9 的数字。")
             continue
         try:
             main(argv)

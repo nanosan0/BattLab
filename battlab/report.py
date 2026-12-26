@@ -247,6 +247,10 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th{text-align:left;color:#64748b;font-weight:500;padding:7px 0;width:42%;vertical-align:top}
 td{padding:7px 0;color:#0f172a;font-variant-numeric:tabular-nums;word-break:break-word}
 tr+tr th,tr+tr td{border-top:1px solid #f1f5f9}
+table.simtbl th{width:auto;padding-right:14px;white-space:nowrap}
+table.simtbl td{padding-left:14px;text-align:right;white-space:nowrap}
+table.simtbl td:first-child{text-align:left;padding-left:0;font-weight:600}
+table.simtbl th:last-child,table.simtbl td:last-child{padding-right:0}
 .tbl-val{font-weight:600}
 
 .seg-head,.seg-row{display:grid;grid-template-columns:62px 1fr 46px 50px;gap:8px;align-items:center;font-size:12px}
@@ -289,6 +293,8 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
     generated = datetime.now().strftime("%Y-%m-%d %H:%M")
     title = meta.get("name") or "笔记本续航测试报告"
     simulated = bool(meta.get("simulated"))
+    is_real = meta.get("mode") == "real" or str(meta.get("gfx", "")) == "real"
+    gfx_label = "真实负载" if is_real else "图形负载"
 
     header = (
         '<header>'
@@ -298,7 +304,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
         f'<span>生成时间 <b>{esc(generated)}</b></span>'
         f'<span>负载档位 <b>{esc(str(meta.get("profile_label") or meta.get("profile") or "—"))}</b></span>'
         f'<span>采样间隔 <b>{esc(str(meta.get("interval", "—")))} 秒</b></span>'
-        + (f'<span>图形负载 <b>{esc(str(meta.get("gfx_desc")))}</b></span>'
+        + (f'<span>{gfx_label} <b>{esc(str(meta.get("gfx_desc")))}</b></span>'
            if meta.get("gfx_desc") and meta.get("gfx", "off") != "off" else '')
         + f'<span>工具版本 <b>BattLab {esc(str(meta.get("version", "1.0.0")))}</b></span>'
         + ('<span>数据来源 <b>虚拟电池（模拟数据）</b></span>' if simulated else '')
@@ -402,6 +408,11 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
     notes: List[str] = []
     if simulated:
         notes.append("本报告由虚拟电池（模拟数据）生成：电量与功率为模型模拟值，不代表任何真实设备的电池表现。")
+    if is_real:
+        notes.append("本报告使用真实应用负载（浏览器视频 / 浏览器 / Office / 网络流量）：结果受软件版本、系统环境与网络状况影响，"
+                     "与合成负载的结果不完全可比。")
+    if meta.get("low_batt_stop") is False:
+        notes.append("本次测试未启用低电量自动停止：测试持续到手动停止 / 电量耗尽 / 最长时长。")
     notes.extend(summary.get("notes") or [])
     notes.append("“预计续航”是按实测放电速率线性外推得到的理论值，实际使用会因亮度、后台程序、网络环境而波动。")
     notes.append("对比不同测试时，请保持屏幕亮度、Wi-Fi 开关、电源计划和后台程序一致。")
@@ -412,6 +423,33 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
 
     note_text = meta.get("note")
     note_html = f'<div class="hint" style="margin-top:6px">备注：{esc(str(note_text))}</div>' if note_text else ""
+
+    # ------------------------------------------------------------ 仿真场景统计
+    scen_html = ""
+    scen_list = summary.get("scenarios") or []
+    sim_meta = meta.get("sim") or {}
+    if scen_list:
+        rows_sim = "".join(
+            f'<tr><td>{esc(str(s.get("label") or s.get("key") or "—"))}</td>'
+            f'<td>{int(s.get("segments") or 0)} 段</td>'
+            f'<td>{num((s.get("total_s") or 0.0) / 60.0, 1, " 分钟")}</td>'
+            f'<td>{num(s.get("avg_power_w"), 1, " W")}</td>'
+            f'<td>{num(s.get("drop_percent"), 1, "%")}</td></tr>'
+            for s in scen_list
+        )
+        sim_hint = str(sim_meta.get("brief") or "按轮次自动切换场景")
+        if sim_meta.get("rounds"):
+            sim_hint = f'共 {int(sim_meta["rounds"])} 轮 · {sim_hint}'
+        scen_title = "真实场景统计" if sim_meta.get("mode") == "real" else "仿真场景统计"
+        scen_html = (
+            '<section class="card">'
+            f'<h2>{scen_title} <span>按场景累计</span></h2>'
+            f'<p class="hint">{esc(sim_hint)}</p>'
+            '<table class="simtbl"><thead><tr><th>场景</th><th>段数</th><th>累计时长</th>'
+            '<th>平均功率</th><th>电量消耗</th></tr></thead>'
+            f'<tbody>{rows_sim}</tbody></table>'
+            '</section>'
+        )
 
     body_html = f"""
 {header}
@@ -448,6 +486,8 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
     {est_html}
   </div>
 </section>
+
+{scen_html}
 
 <section class="card">
   <h2>测试说明与建议</h2>

@@ -11,6 +11,7 @@ import ctypes
 import math
 import os
 import sys
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,13 +22,17 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from . import __version__
+from .cpu_power import CpuPower
 from .gfx import PROFILE_GFX, gfx_desc, resolve_level
 from .gpu import GpuUsage
 from .gui import GuiApi, _res_path
+from .real import REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, probe_real
+from .real_web import DEFAULT_HOME_URL, DEFAULT_VIDEO_URL
+from .scenario import DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, SIM_PROFILE, real_scenario_brief, scenario_brief
 
 # --------------------------------------------------------------------------
 # 配色
@@ -45,85 +50,112 @@ C_RED = "#ef4444"
 C_CYAN = "#22d3ee"
 
 PROFILES = [
-    ("office", "办公 · 半核周期性突发负载"),
-    ("heavy", "重度 · 全核满载"),
-    ("light", "轻度 · 低占空比"),
-    ("idle", "空闲 · 不额外加负载"),
+    ("real", "真实应用 · 混合日常（Office / 浏览器 / 视频 / 网络）"),
 ]
 PROFILE_DESC = {
-    "office": "半核线程、10 秒忙 / 10 秒闲的周期性突发负载，近似办公软件 / 视频会议。",
-    "heavy": "全部核心满载，近似渲染 / 编译 / 游戏，功耗最高。",
-    "light": "少量线程 + 低占空比，近似文档 / 网页浏览。",
-    "idle": "不施加任何额外负载，测空载续航上限。",
+    "real": "真实应用混合场景：按轮次切换真实负载 —— 办公生产力（Office 自动化）→ 网页浏览（自定义网址滑动）→ "
+            "视频播放（自定义视频地址）→ 社交 / 会议（真实网络流量）；某段不可用时自动降级为合成负载。",
+    "real_video": f"{REAL_INFO['video']['desc']}。{REAL_INFO['video']['hint']}。",
+    "real_web": f"{REAL_INFO['web']['desc']}。{REAL_INFO['web']['hint']}。",
+    "real_office": f"{REAL_INFO['office']['desc']}。{REAL_INFO['office']['hint']}。",
+    "real_net": f"{REAL_INFO['net']['desc']}。{REAL_INFO['net']['hint']}。",
 }
 
-_QSS = """
-QMainWindow, QWidget#root { background: #0b1220; }
-QLabel { color: #dbe6ff; background: transparent; }
-QFrame#card { background: #121d33; border: 1px solid #223354; border-radius: 10px; }
-QLabel[cls="h1"] { font-size: 20px; font-weight: 700; }
-QLabel[cls="sub"] { color: #8ea3c6; font-size: 11px; }
-QLabel[cls="cardtitle"] { font-size: 13px; font-weight: 700; }
-QLabel[cls="field"] { color: #8ea3c6; font-size: 12px; }
-QLabel[cls="hint"] { color: #6f84a8; font-size: 11px; }
-QLabel[cls="muted"] { color: #8ea3c6; font-size: 12px; }
-QLabel[cls="kv"] { font-size: 13px; font-weight: 600; }
-QLabel[cls="statk"] { color: #6f84a8; font-size: 11px; }
-QLabel[cls="bigtime"] { color: #f59e0b; font-size: 36px; font-weight: 700; }
+# --------------------------------------------------------------------------
+# 主题：明亮 / 黑暗
+# --------------------------------------------------------------------------
+_THEMES: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "bg": "#0b1220", "panel": "#121d33", "edge": "#223354",
+        "text": "#dbe6ff", "muted": "#8ea3c6", "faint": "#5d7297",
+        "input": "#0d1830", "input_focus": "#3b82f6", "hover": "#1a2947",
+        "btn": "#1a2947", "btn_edge": "#2b3f66", "btn_hover": "#22355b",
+        "btn_pressed": "#16233e", "item": "#14213c", "sel": "#1d4ed8",
+        "grid": "#182848", "grid2": "#16243f", "logbg": "#0a1426",
+        "logtxt": "#b9c9e6", "dialog": "#121d33",
+    },
+    "light": {
+        "bg": "#f4f6fb", "panel": "#ffffff", "edge": "#d7dce8",
+        "text": "#1f2937", "muted": "#5b6b84", "faint": "#8a97ad",
+        "input": "#ffffff", "input_focus": "#3b82f6", "hover": "#eef2fb",
+        "btn": "#e8edf7", "btn_edge": "#cfd8e8", "btn_hover": "#dbe4f2",
+        "btn_pressed": "#c8d3e6", "item": "#ffffff", "sel": "#3b82f6",
+        "grid": "#e6ebf4", "grid2": "#edf1f8", "logbg": "#fbfcfe",
+        "logtxt": "#334155", "dialog": "#ffffff",
+    },
+}
 
-QPushButton { background: #1a2947; color: #dbe6ff; border: 1px solid #2b3f66; border-radius: 7px;
-              padding: 7px 12px; font-size: 13px; }
-QPushButton:hover { background: #22355b; }
-QPushButton:pressed { background: #16233e; }
-QPushButton:disabled { color: #54688c; background: #141f38; border-color: #1d2c49; }
-QPushButton[kind="start"] { background: #15803d; border-color: #16a34a; color: #ffffff; font-weight: 700; font-size: 14px; }
-QPushButton[kind="start"]:hover { background: #16a34a; }
-QPushButton[kind="start"]:disabled { background: #123326; border-color: #163d2c; color: #4c7a63; }
-QPushButton[kind="stop"] { background: #b45309; border-color: #d97706; color: #ffffff; font-weight: 600; }
-QPushButton[kind="stop"]:hover { background: #d97706; }
-QPushButton[kind="stop"]:disabled { background: #2a2418; border-color: #3a3020; color: #7a6a4a; }
-QPushButton[kind="reset"] { background: #991b1b; border-color: #b91c1c; color: #ffffff; font-weight: 600; }
-QPushButton[kind="reset"]:hover { background: #b91c1c; }
-QPushButton[kind="reset"]:disabled { background: #2a1a1c; border-color: #3a2326; color: #7a5559; }
-QPushButton[kind="flat"] { background: transparent; border: 1px solid transparent; color: #8ea3c6;
-                           padding: 5px 8px; font-size: 12px; }
-QPushButton[kind="flat"]:hover { background: #1a2947; color: #dbe6ff; }
-QPushButton[kind="tab"] { background: #0e1930; border: 1px solid #223354; color: #8ea3c6;
-                          border-radius: 6px; padding: 4px 12px; font-size: 12px; }
-QPushButton[kind="tab"]:checked { background: #1d4ed8; border-color: #3b82f6; color: #ffffff; font-weight: 600; }
 
-QLineEdit, QComboBox { background: #0d1830; border: 1px solid #223354; border-radius: 6px;
-                       padding: 6px 8px; color: #dbe6ff; font-size: 12px; min-height: 16px; }
-QLineEdit:focus, QComboBox:focus { border-color: #3b82f6; }
-QComboBox QAbstractItemView { background: #14213c; color: #dbe6ff; border: 1px solid #2b3f66;
-                              selection-background-color: #1d4ed8; outline: 0; }
-QComboBox::drop-down { border: none; width: 20px; }
+def _qss(theme: str) -> str:
+    c = _THEMES.get(theme, _THEMES["dark"])
+    return f"""
+QMainWindow, QWidget#root {{ background: {c['bg']}; }}
+QLabel {{ color: {c['text']}; background: transparent; }}
+QFrame#card {{ background: {c['panel']}; border: 1px solid {c['edge']}; border-radius: 10px; }}
+QLabel[cls="h1"] {{ font-size: 20px; font-weight: 700; }}
+QLabel[cls="sub"] {{ color: {c['muted']}; font-size: 11px; }}
+QLabel[cls="cardtitle"] {{ font-size: 13px; font-weight: 700; }}
+QLabel[cls="field"] {{ color: {c['muted']}; font-size: 12px; }}
+QLabel[cls="hint"] {{ color: {c['faint']}; font-size: 11px; }}
+QLabel[cls="muted"] {{ color: {c['muted']}; font-size: 12px; }}
+QLabel[cls="kv"] {{ font-size: 13px; font-weight: 600; }}
+QLabel[cls="statk"] {{ color: {c['faint']}; font-size: 11px; }}
+QLabel[cls="bigtime"] {{ color: #f59e0b; font-size: 36px; font-weight: 700; }}
+QLabel[cls="bigval"] {{ color: {c['text']}; font-size: 22px; font-weight: 700; }}
 
-QPlainTextEdit { background: #0a1426; border: 1px solid #1c2c49; border-radius: 6px;
-                 color: #b9c9e6; font-size: 11px; padding: 4px;
-                 font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI"; }
+QPushButton {{ background: {c['btn']}; color: {c['text']}; border: 1px solid {c['btn_edge']}; border-radius: 7px;
+              padding: 7px 12px; font-size: 13px; }}
+QPushButton:hover {{ background: {c['btn_hover']}; }}
+QPushButton:pressed {{ background: {c['btn_pressed']}; }}
+QPushButton:disabled {{ color: {c['faint']}; background: {c['bg']}; border-color: {c['edge']}; }}
+QPushButton[kind="start"] {{ background: #15803d; border-color: #16a34a; color: #ffffff; font-weight: 700; font-size: 14px; }}
+QPushButton[kind="start"]:hover {{ background: #16a34a; }}
+QPushButton[kind="start"]:disabled {{ background: #123326; border-color: #163d2c; color: #4c7a63; }}
+QPushButton[kind="stop"] {{ background: #b45309; border-color: #d97706; color: #ffffff; font-weight: 600; }}
+QPushButton[kind="stop"]:hover {{ background: #d97706; }}
+QPushButton[kind="stop"]:disabled {{ background: #2a2418; border-color: #3a3020; color: #7a6a4a; }}
+QPushButton[kind="reset"] {{ background: #991b1b; border-color: #b91c1c; color: #ffffff; font-weight: 600; }}
+QPushButton[kind="reset"]:hover {{ background: #b91c1c; }}
+QPushButton[kind="reset"]:disabled {{ background: #2a1a1c; border-color: #3a2326; color: #7a5559; }}
+QPushButton[kind="flat"] {{ background: transparent; border: 1px solid transparent; color: {c['muted']};
+                           padding: 5px 8px; font-size: 12px; }}
+QPushButton[kind="flat"]:hover {{ background: {c['hover']}; color: {c['text']}; }}
+QPushButton[kind="tab"] {{ background: {c['bg']}; border: 1px solid {c['edge']}; color: {c['muted']};
+                          border-radius: 6px; padding: 4px 12px; font-size: 12px; }}
+QPushButton[kind="tab"]:checked {{ background: #1d4ed8; border-color: #3b82f6; color: #ffffff; font-weight: 600; }}
 
-QListWidget { background: #0d1830; border: 1px solid #223354; border-radius: 8px;
-              color: #dbe6ff; font-size: 12px; outline: 0; }
-QListWidget::item { padding: 7px 8px; border-bottom: 1px solid #16233e; }
-QListWidget::item:selected { background: #1d3a6e; color: #ffffff; }
+QLineEdit, QComboBox {{ background: {c['input']}; border: 1px solid {c['edge']}; border-radius: 6px;
+                       padding: 6px 8px; color: {c['text']}; font-size: 12px; min-height: 16px; }}
+QLineEdit:focus, QComboBox:focus {{ border-color: {c['input_focus']}; }}
+QComboBox QAbstractItemView {{ background: {c['item']}; color: {c['text']}; border: 1px solid {c['btn_edge']};
+                              selection-background-color: {c['sel']}; outline: 0; }}
+QComboBox::drop-down {{ border: none; width: 20px; }}
 
-QProgressBar { background: #0d1830; border: 1px solid #223354; border-radius: 5px; text-align: center; }
-QProgressBar::chunk { background: #22c55e; border-radius: 4px; }
+QPlainTextEdit {{ background: {c['logbg']}; border: 1px solid {c['edge']}; border-radius: 6px;
+                 color: {c['logtxt']}; font-size: 11px; padding: 4px;
+                 font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI"; }}
 
-QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
-QScrollBar::handle:vertical { background: #2b3f66; border-radius: 4px; min-height: 24px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QListWidget {{ background: {c['input']}; border: 1px solid {c['edge']}; border-radius: 8px;
+              color: {c['text']}; font-size: 12px; outline: 0; }}
+QListWidget::item {{ padding: 7px 8px; border-bottom: 1px solid {c['grid2']}; }}
+QListWidget::item:selected {{ background: #1d3a6e; color: #ffffff; }}
 
-QDialog, QMessageBox { background: #121d33; }
-QMessageBox QLabel { color: #dbe6ff; }
+QProgressBar {{ background: {c['input']}; border: 1px solid {c['edge']}; border-radius: 5px; text-align: center; }}
+QProgressBar::chunk {{ background: #22c55e; border-radius: 4px; }}
 
-QCheckBox { color: #dbe6ff; font-size: 12px; spacing: 7px; }
-QCheckBox::indicator { width: 14px; height: 14px; border-radius: 3px;
-                       border: 1px solid #2b3f66; background: #0d1830; }
-QCheckBox::indicator:hover { border-color: #3b82f6; }
-QCheckBox::indicator:checked { background: #3b82f6; border-color: #60a5fa; }
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: {c['btn_edge']}; border-radius: 4px; min-height: 24px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+
+QDialog, QMessageBox {{ background: {c['dialog']}; }}
+QMessageBox QLabel {{ color: {c['text']}; }}
+
+QCheckBox {{ color: {c['text']}; font-size: 12px; spacing: 7px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 3px;
+                       border: 1px solid {c['btn_edge']}; background: {c['input']}; }}
+QCheckBox::indicator:hover {{ border-color: {c['input_focus']}; }}
+QCheckBox::indicator:checked {{ background: #3b82f6; border-color: #60a5fa; }}
 """
 
 
@@ -310,32 +342,38 @@ class GaugeWidget(QWidget):
 # --------------------------------------------------------------------------
 # 实时曲线（QPainter 自绘）
 # --------------------------------------------------------------------------
+# 指标定义：key -> (列索引, 标签, 单位, 颜色, 是否百分比 0-100)
+_METRICS = {
+    "overview": None,                          # 综合：多条曲线叠加
+    "percent": (1, "电池电量", "%", C_BLUE, True),
+    "power": (2, "放电功率", "W", C_ORANGE, False),
+    "cpu": (3, "CPU 使用率", "%", C_GREEN, True),
+    "cpu_power": (4, "CPU 功耗", "W", C_RED, False),
+    "mem": (5, "内存占用", "%", C_CYAN, True),
+}
+_OVERVIEW_SERIES = [
+    ("percent", 1, "电量", C_BLUE),
+    ("power", 2, "功率", C_ORANGE),
+    ("cpu", 3, "CPU", C_GREEN),
+    ("cpu_power", 4, "CPU功耗", C_RED),
+    ("mem", 5, "内存", C_CYAN),
+]
+
+
 class ChartWidget(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.points: List[Any] = []
-        self.metric = "percent"     # percent | power
+        self.metric = "overview"   # overview | percent | power | cpu | mem
         self.setMinimumHeight(210)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_data(self, points: List[Any], metric: str) -> None:
         self.points = points or []
-        self.metric = metric
+        self.metric = metric if metric in _METRICS else "overview"
         self.update()
 
-    def paintEvent(self, _ev) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor("#0b1426"))
-
-        ml, mr, mt, mb = 44, 14, 12, 24
-        pw, ph = w - ml - mr, h - mt - mb
-        if pw < 40 or ph < 40:
-            p.end()
-            return
-
-        idx = 1 if self.metric == "percent" else 2
+    def _series(self, idx: int) -> List[Tuple[float, float]]:
         pts: List[Tuple[float, float]] = []
         for row in self.points:
             try:
@@ -343,9 +381,32 @@ class ChartWidget(QWidget):
                     pts.append((float(row[0]), float(row[idx])))
             except (TypeError, ValueError, IndexError):
                 continue
+        return pts
 
-        # y 范围
-        if self.metric == "percent":
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        p.fillRect(self.rect(), QColor("#0b1426"))
+
+        ml, mr, mt, mb = 46, 14, 12, 24
+        pw, ph = w - ml - mr, h - mt - mb
+        if pw < 40 or ph < 40:
+            p.end()
+            return
+
+        if self.metric == "overview":
+            self._paint_overview(p, ml, mt, pw, ph)
+        else:
+            self._paint_single(p, ml, mt, pw, ph)
+        p.end()
+
+    # ---- 单指标 ----
+    def _paint_single(self, p: QPainter, ml: int, mt: int, pw: int, ph: int) -> None:
+        idx, label, unit, color, is_pct = _METRICS[self.metric]
+        pts = self._series(idx)
+
+        if is_pct:
             y0, y1, step = 0.0, 100.0, 20.0
         else:
             top = max([v for _, v in pts], default=0.0) * 1.2 or 10.0
@@ -359,8 +420,68 @@ class ChartWidget(QWidget):
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(10)
         p.setFont(f)
+        self._draw_grid(p, ml, mt, pw, ph, y0, y1, step, xmax, xstep, self.width())
 
-        # 横向网格 + y 刻度
+        if len(pts) < 2:
+            self._draw_empty(p, ml, mt, pw, ph)
+            return
+
+        c = QColor(color)
+
+        def px(t: float, val: float) -> QPointF:
+            return QPointF(ml + (t / xmax) * pw, mt + ph - (val - y0) / (y1 - y0) * ph)
+
+        self._draw_filled_line(p, pts, c, px, mt, ph)
+
+    # ---- 综合：多指标叠加（各自归一化到 0-100） ----
+    def _paint_overview(self, p: QPainter, ml: int, mt: int, pw: int, ph: int) -> None:
+        xmax = 30.0
+        any_pts = False
+        for _, idx, _lbl, _c in _OVERVIEW_SERIES:
+            pts = self._series(idx)
+            if pts:
+                any_pts = True
+                xmax = max(xmax, max(t for t, _ in pts))
+        xmax = max(xmax, 30.0)
+        xstep = _nice_step(xmax / 5.0)
+
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(10)
+        p.setFont(f)
+        self._draw_grid(p, ml, mt, pw, ph, 0.0, 100.0, 20.0, xmax, xstep, self.width())
+
+        if not any_pts:
+            self._draw_empty(p, ml, mt, pw, ph)
+            return
+
+        # 归一化：percent/cpu/mem 直接用 0-100；power / cpu_power 各自归一化到历史最大值的百分比
+        norms: Dict[str, float] = {}
+        for key, idx, _lbl, _c in _OVERVIEW_SERIES:
+            if key in ("power", "cpu_power"):
+                pts = self._series(idx)
+                mx = max((v for _, v in pts), default=1.0)
+                norms[key] = max(1.0, mx)
+
+        for key, idx, lbl, color in _OVERVIEW_SERIES:
+            pts = self._series(idx)
+            if len(pts) < 2:
+                continue
+            norm = norms.get(key, 100.0)
+            c = QColor(color)
+
+            def px(t: float, val: float, _norm: float = norm) -> QPointF:
+                v = val / _norm * 100.0
+                return QPointF(ml + (t / xmax) * pw, mt + ph - (v / 100.0) * ph)
+
+            self._draw_line(p, pts, c, px)
+
+        # 图例
+        self._draw_legend(p, ml, mt, pw)
+
+    # ---- 绘制辅助 ----
+    def _draw_grid(self, p: QPainter, ml: int, mt: int, pw: int, ph: int,
+                   y0: float, y1: float, step: float, xmax: float, xstep: float,
+                   width: int) -> None:
         v = y0
         guard = 0
         while v <= y1 + 1e-9 and guard < 30:
@@ -374,7 +495,6 @@ class ChartWidget(QWidget):
             v += step
             guard += 1
 
-        # 纵向网格 + x 刻度
         v = 0.0
         guard = 0
         while v <= xmax + 1e-9 and guard < 30:
@@ -388,23 +508,17 @@ class ChartWidget(QWidget):
             guard += 1
 
         p.setPen(QColor("#6f84a8"))
-        p.drawText(QRectF(ml, h - 14, pw, 12), Qt.AlignmentFlag.AlignRight, "时间（秒）")
+        p.drawText(QRectF(ml, mt + ph + 16, pw, 12), Qt.AlignmentFlag.AlignRight, "时间（秒）")
 
-        if len(pts) < 2:
-            f2 = QFont("Microsoft YaHei UI")
-            f2.setPixelSize(13)
-            p.setFont(f2)
-            p.setPen(QColor(C_FAINT))
-            p.drawText(QRectF(ml, mt, pw, ph), Qt.AlignmentFlag.AlignCenter, "等待采样数据…")
-            p.end()
-            return
+    def _draw_empty(self, p: QPainter, ml: int, mt: int, pw: int, ph: int) -> None:
+        f2 = QFont("Microsoft YaHei UI")
+        f2.setPixelSize(13)
+        p.setFont(f2)
+        p.setPen(QColor(C_FAINT))
+        p.drawText(QRectF(ml, mt, pw, ph), Qt.AlignmentFlag.AlignCenter, "等待采样数据…")
 
-        color = QColor(C_BLUE if self.metric == "percent" else C_ORANGE)
-
-        def px(t: float, val: float) -> QPointF:
-            return QPointF(ml + (t / xmax) * pw, mt + ph - (val - y0) / (y1 - y0) * ph)
-
-        # 面积渐变
+    def _draw_filled_line(self, p: QPainter, pts: List[Tuple[float, float]],
+                          color: QColor, px, mt: int, ph: int) -> None:
         area = QPainterPath()
         first = px(*pts[0])
         area.moveTo(first.x(), mt + ph)
@@ -424,8 +538,10 @@ class ChartWidget(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(grad))
         p.drawPath(area)
+        self._draw_line(p, pts, color, px)
 
-        # 折线
+    def _draw_line(self, p: QPainter, pts: List[Tuple[float, float]],
+                   color: QColor, px) -> None:
         line = QPainterPath()
         line.moveTo(px(*pts[0]))
         for t, val in pts[1:]:
@@ -433,12 +549,25 @@ class ChartWidget(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(color, 2))
         p.drawPath(line)
-
-        # 最新点
         p.setPen(QPen(QColor("#ffffff"), 1.5))
         p.setBrush(QBrush(color))
-        p.drawEllipse(last, 3.5, 3.5)
-        p.end()
+        p.drawEllipse(px(*pts[-1]), 3.0, 3.0)
+
+    def _draw_legend(self, p: QPainter, ml: int, mt: int, pw: int) -> None:
+        x = ml + 6
+        y = mt + 4
+        for key, idx, lbl, color in _OVERVIEW_SERIES:
+            if len(self._series(idx)) < 2:
+                continue
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(color)))
+            p.drawRect(QRectF(x, y, 10, 3))
+            p.setPen(QColor(C_MUTED))
+            f = QFont("Microsoft YaHei UI")
+            f.setPixelSize(10)
+            p.setFont(f)
+            p.drawText(QRectF(x + 14, y - 5, 46, 14), Qt.AlignmentFlag.AlignLeft, lbl)
+            x += 64
 
 
 # --------------------------------------------------------------------------
@@ -574,10 +703,13 @@ class MainWindow(QMainWindow):
         self.api = api
         self.meter = SysMeter()
         self.gpu = GpuUsage()
+        self.cpu_power = CpuPower()
         self._log_index = 0
-        self._metric = "percent"
+        self._metric = "overview"
         self._last_status = "idle"
         self._reports_dialog: Optional[ReportsDialog] = None
+        self._history: List[List[Any]] = []   # [时间秒, 电量%, 功率W, cpu%, mem%]
+        self._hist_t0: Optional[float] = None
 
         self.setWindowTitle("BattLab · 笔记本电池健康与续航测试")
         self.resize(1290, 870)
@@ -611,6 +743,7 @@ class MainWindow(QMainWindow):
             self.chk_virtual.blockSignals(False)
             self._sync_virtual_label()
         self._sync_gfx_hint()
+        self._sync_low_stop_ui()
 
         self.timer = QTimer(self)
         self.timer.setInterval(500)
@@ -647,10 +780,31 @@ class MainWindow(QMainWindow):
         col.addWidget(_lbl(f"BattLab v{__version__} · 电量 / 功率 / 健康度 / 续航评测", "sub"))
         h.addLayout(col)
         h.addStretch(1)
+        self.btn_theme = QPushButton("☀ 明亮")
+        self.btn_theme.setProperty("kind", "flat")
+        self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_theme.setToolTip("切换界面明亮 / 黑暗主题")
+        self.btn_theme.clicked.connect(self._on_toggle_theme)
+        h.addWidget(self.btn_theme)
         self.lbl_pill = QLabel("● 就绪")
         self.lbl_pill.setStyleSheet(f"color: {C_MUTED}; font-size: 13px; font-weight: 600;")
         h.addWidget(self.lbl_pill)
         return h
+
+    def _on_toggle_theme(self) -> None:
+        """切换明亮 / 黑暗主题。"""
+        app = QApplication.instance()
+        if not app:
+            return
+        new_theme = "light" if _CURRENT_THEME == "dark" else "dark"
+        _apply_theme(app, new_theme)
+        self.btn_theme.setText("🌙 黑暗" if new_theme == "light" else "☀ 明亮")
+        # 让图表跟随主题刷新（曲线 / 电池环背景）
+        for w in (self.chart, self.meter):
+            try:
+                w.update()
+            except Exception:
+                pass
 
     def _build_control_card(self) -> QFrame:
         card, v = self._card("测试控制")
@@ -661,15 +815,52 @@ class MainWindow(QMainWindow):
             self.cb_profile.addItem(label, key)
         self.cb_profile.currentIndexChanged.connect(self._on_profile_changed)
         v.addWidget(self.cb_profile)
-        self.lbl_desc = _lbl(PROFILE_DESC["office"], "hint")
+        self.lbl_desc = _lbl(PROFILE_DESC["real"], "hint")
         self.lbl_desc.setWordWrap(True)
         v.addWidget(self.lbl_desc)
+
+        # 自定义浏览网址与视频地址
+        v.addWidget(_lbl("浏览网址（网页场景）", "field"))
+        self.ed_web_url = QLineEdit()
+        self.ed_web_url.setText(DEFAULT_HOME_URL)
+        self.ed_web_url.setPlaceholderText("例如 https://www.bilibili.com/")
+        v.addWidget(self.ed_web_url)
+        v.addWidget(_lbl("视频地址（视频场景）", "field"))
+        self.ed_video_url = QLineEdit()
+        self.ed_video_url.setText(DEFAULT_VIDEO_URL)
+        self.ed_video_url.setPlaceholderText("例如 https://www.bilibili.com/video/BV...")
+        v.addWidget(self.ed_video_url)
+
+        # 各模块运行时间（分钟）
+        v.addWidget(_lbl("各模块运行时间（分钟）", "field"))
+        self._seg_spins: Dict[str, QSpinBox] = {}
+        seg_meta = [
+            ("office", "办公 Office"), ("web", "网页浏览器"),
+            ("video", "视频播放"), ("chat", "网络流量"),
+        ]
+        for i in range(0, len(seg_meta), 2):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            for key, label in seg_meta[i:i + 2]:
+                box = QHBoxLayout()
+                box.setSpacing(4)
+                box.addWidget(_lbl(label, "hint"))
+                sp = QSpinBox()
+                sp.setRange(1, 240)
+                sp.setValue(int(DEFAULT_SEGMENT_MINUTES))
+                sp.setSuffix(" 分")
+                sp.setToolTip(f"{label}场景每次运行时长（分钟）")
+                box.addWidget(sp)
+                box.addStretch(1)
+                self._seg_spins[key] = sp
+                row.addLayout(box)
+            v.addLayout(row)
 
         self.chk_virtual = QCheckBox("跳过电池检测（无电池时用虚拟电池）")
         self.chk_virtual.setCursor(Qt.CursorShape.PointingHandCursor)
         self.chk_virtual.setToolTip(
             "本机没有电池时，跳过电池检测：用模拟电池跑通完整测试流程。\n"
-            "数据为模拟值（60× 加速），仅用于体验流程 / 演示，不代表真实电池。"
+            "数据为模拟值（按真实时间放电），仅用于体验流程 / 演示，不代表真实电池。"
         )
         self.chk_virtual.toggled.connect(self._on_virtual_toggled)
         v.addWidget(self.chk_virtual)
@@ -707,18 +898,26 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.cb_interval, 1, 1)
         grid.addWidget(self.cb_gfx, 1, 2)
         v.addLayout(grid)
+
+        row_low = QHBoxLayout()
+        row_low.setSpacing(8)
+        self.chk_low_stop = QCheckBox("低电量时自动结束测试")
+        self.chk_low_stop.setChecked(True)
+        self.chk_low_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_low_stop.setToolTip(
+            "勾选（默认）：电量降到「停止电量阈值」时自动停止测试并生成报告，避免低电量关机丢数据。\n"
+            "取消勾选：不按阈值停止，一直测到手动停止、电量耗尽（0%）或达到最长时长（12 小时）。"
+        )
+        self.chk_low_stop.toggled.connect(self._on_low_stop_toggled)
+        self.lbl_low_stop = _lbl("", "hint")
+        row_low.addWidget(self.chk_low_stop)
+        row_low.addWidget(self.lbl_low_stop)
+        row_low.addStretch(1)
+        v.addLayout(row_low)
+
         self.lbl_gfx = _lbl("", "hint")
         self.lbl_gfx.setWordWrap(True)
         v.addWidget(self.lbl_gfx)
-
-        v.addWidget(_lbl("测试名称（可选）", "field"))
-        self.ed_name = QLineEdit()
-        self.ed_name.setPlaceholderText("例如：会议室办公续航")
-        v.addWidget(self.ed_name)
-        v.addWidget(_lbl("备注（可选）", "field"))
-        self.ed_note = QLineEdit()
-        self.ed_note.setPlaceholderText("例如：50% 亮度、Wi-Fi 关闭")
-        v.addWidget(self.ed_note)
 
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -787,16 +986,17 @@ class MainWindow(QMainWindow):
         grid.setSpacing(8)
         self.v_cpu = self._cell(grid, 0, 0, "CPU 使用率", "--", C_BLUE)
         self.v_mem = self._cell(grid, 0, 1, "内存使用率", "--", C_CYAN)
+        self.v_cpu_power = self._cell(grid, 0, 2, "CPU 功耗", "--", C_RED)
         self.v_power = self._cell(grid, 1, 0, "电池放电功率", "N/A", C_ORANGE)
         self.v_temp = self._cell(grid, 1, 1, "电池温度", "--", C_RED)
+        self.v_gpu = self._cell(grid, 1, 2, "GPU 使用率", "--", C_CYAN)
         v.addLayout(grid)
 
         grid2 = QGridLayout()
         grid2.setSpacing(6)
         self.v_avg = self._cell(grid2, 0, 0, "平均功率", "--", C_GREEN)
         self.v_samples = self._cell(grid2, 0, 1, "采样点", "0", C_BLUE)
-        self.v_gpu = self._cell(grid2, 0, 2, "GPU 使用率", "--", C_CYAN)
-        self.v_state = self._cell(grid2, 0, 3, "测试状态", "空闲", C_MUTED)
+        self.v_state = self._cell(grid2, 0, 2, "测试状态", "空闲", C_MUTED)
         v.addLayout(grid2)
         v.addStretch(1)
         return card
@@ -826,15 +1026,24 @@ class MainWindow(QMainWindow):
         head.setSpacing(6)
         head.addWidget(_lbl("实时曲线", "cardtitle"))
         head.addSpacing(8)
-        self.btn_tab_pct = QPushButton("电池电量")
-        self.btn_tab_power = QPushButton("放电功率")
-        for b in (self.btn_tab_pct, self.btn_tab_power):
+        self._tab_btns: Dict[str, QPushButton] = {}
+        tabs = [
+            ("overview", "综合"),
+            ("percent", "电池电量"),
+            ("power", "放电功率"),
+            ("cpu", "CPU 使用率"),
+            ("cpu_power", "CPU 功耗"),
+            ("mem", "内存占用"),
+        ]
+        for key, label in tabs:
+            b = QPushButton(label)
             b.setProperty("kind", "tab")
             b.setCheckable(True)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_tab_pct.setChecked(True)
-        head.addWidget(self.btn_tab_pct)
-        head.addWidget(self.btn_tab_power)
+            b.clicked.connect(lambda _=False, k=key: self._set_metric(k))
+            self._tab_btns[key] = b
+            head.addWidget(b)
+        self._tab_btns["overview"].setChecked(True)
         head.addStretch(1)
         self.lbl_chart_latest = _lbl("", "muted")
         head.addWidget(self.lbl_chart_latest)
@@ -842,9 +1051,6 @@ class MainWindow(QMainWindow):
 
         self.chart = ChartWidget()
         v.addWidget(self.chart, 1)
-
-        self.btn_tab_pct.clicked.connect(lambda: self._set_metric("percent"))
-        self.btn_tab_power.clicked.connect(lambda: self._set_metric("power"))
         return card
 
     def _build_log_card(self) -> QFrame:
@@ -874,15 +1080,72 @@ class MainWindow(QMainWindow):
     # ---------------- 事件 ----------------
     def _on_profile_changed(self, _idx: int) -> None:
         key = self.cb_profile.currentData()
-        self.lbl_desc.setText(PROFILE_DESC.get(key, ""))
+        desc = PROFILE_DESC.get(key, "")
+        if key in REAL_PROFILES:
+            try:
+                pr = probe_real()
+                kind = REAL_PROFILES[key].get("kind")
+                if kind:
+                    info = pr.get(kind) or {}
+                    status = "本机可用" if info.get("available") else f"本机不可用：{info.get('reason')}"
+                    desc = f"{desc}（{status}）"
+                else:
+                    bad = [f"{v['label']}：{v['reason']}" for v in pr.values() if not v.get("available")]
+                    if bad:
+                        desc = f"{desc}（本机不可用项：{'；'.join(bad)}）"
+            except Exception:
+                pass
+        self.lbl_desc.setText(desc)
         self._sync_gfx_hint()
 
     def _on_gfx_changed(self, _idx: int) -> None:
         self._sync_gfx_hint()
 
+    def _on_low_stop_toggled(self, _on: bool) -> None:
+        self._sync_low_stop_ui()
+
+    def _sync_low_stop_ui(self) -> None:
+        """低电量自动停止开关：关闭时禁用阈值下拉并提示。"""
+        on = self.chk_low_stop.isChecked()
+        self.cb_stop.setEnabled(on)
+        if on:
+            self.lbl_low_stop.setText("到阈值自动停止并出报告")
+            self.lbl_low_stop.setStyleSheet("")
+        else:
+            self.lbl_low_stop.setText("关闭：测到手动停止 / 电量耗尽")
+            self.lbl_low_stop.setStyleSheet(f"color: {C_ORANGE}; font-size: 11px;")
+
     def _sync_gfx_hint(self) -> None:
         """根据场景 + 图形负载下拉更新提示文字。"""
         key = self.cb_profile.currentData() or "office"
+        if key == SIM_PROFILE:
+            # 仿真运行：图形负载随场景自动切换，手动下拉禁用
+            self.cb_gfx.blockSignals(True)
+            self.cb_gfx.setCurrentIndex(0)
+            self.cb_gfx.blockSignals(False)
+            self.cb_gfx.setEnabled(False)
+            self.lbl_gfx.setText(
+                f"仿真场景轮换：{scenario_brief(DEFAULT_ROUND_MINUTES)}"
+                " · CPU 与图形负载随场景自动切换"
+            )
+            self.lbl_gfx.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
+            return
+        if key in REAL_PROFILES:
+            # 真实应用负载：不叠加合成的图形 / CPU 负载，下拉禁用
+            self.cb_gfx.blockSignals(True)
+            self.cb_gfx.setCurrentIndex(0)
+            self.cb_gfx.blockSignals(False)
+            self.cb_gfx.setEnabled(False)
+            if key == REAL_PROFILE:
+                text = (f"真实场景轮换：{real_scenario_brief(DEFAULT_ROUND_MINUTES)}"
+                        " · 不叠加合成 CPU / 图形负载")
+            else:
+                kind = REAL_SINGLE_PROFILES.get(key, "")
+                text = f"真实负载：{REAL_INFO.get(kind, {}).get('desc', '')}"
+            self.lbl_gfx.setText(text)
+            self.lbl_gfx.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
+            return
+        self.cb_gfx.setEnabled(True)
         choice = self.cb_gfx.currentData() or "auto"
         level = resolve_level(choice, key)
         if level == "off":
@@ -907,7 +1170,7 @@ class MainWindow(QMainWindow):
     def _sync_virtual_label(self) -> None:
         if self.chk_virtual.isChecked():
             self.lbl_virtual.setText(
-                "已跳过电池检测：使用虚拟电池（模拟数据 · 60× 加速），复位可重新充满"
+                "已跳过电池检测：使用虚拟电池（模拟数据 · 按真实时间放电），复位可重新充满"
             )
             self.lbl_virtual.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
         else:
@@ -916,20 +1179,25 @@ class MainWindow(QMainWindow):
 
     def _set_metric(self, metric: str) -> None:
         self._metric = metric
-        self.btn_tab_pct.setChecked(metric == "percent")
-        self.btn_tab_power.setChecked(metric == "power")
+        for key, b in self._tab_btns.items():
+            b.setChecked(key == metric)
         self.chart.metric = metric
         self.chart.update()
 
     def _on_start(self) -> None:
+        seg_minutes = {k: float(sp.value()) for k, sp in self._seg_spins.items()}
         cfg = {
-            "profile": self.cb_profile.currentData() or "office",
+            "profile": self.cb_profile.currentData() or "real",
             "gfx": self.cb_gfx.currentData() or "auto",
             "stop_at": float(self.cb_stop.currentData() or 5),
+            "low_batt_stop": self.chk_low_stop.isChecked(),
             "interval": float(self.cb_interval.currentData() or 5),
             "max_hours": 12.0,
-            "name": self.ed_name.text().strip(),
-            "note": self.ed_note.text().strip(),
+            "name": "",
+            "note": "",
+            "web_url": self.ed_web_url.text().strip(),
+            "video_url": self.ed_video_url.text().strip(),
+            "seg_minutes": seg_minutes,
         }
         r = self.api.test_start(cfg)
         if not (r or {}).get("ok"):
@@ -1013,30 +1281,68 @@ class MainWindow(QMainWindow):
 
         # 右侧状态
         self.lbl_time.setText(_clock(t.get("elapsed")))
-        self.v_cpu.setText(f"{self.meter.cpu_percent():.0f}%")
-        self.v_mem.setText(f"{self.meter.mem_percent():.0f}%")
         pw = t.get("power_w") if st != "idle" else b.get("power_w")
         self.v_power.setText(f"{abs(pw):.1f} W" if pw is not None else "N/A")
         self.v_temp.setText(f"{temp:.1f} °C" if temp is not None else "--")
 
-        pts = (s.get("monitor") or {}).get("points") or []
+        # 采样 CPU / 内存 / CPU 功耗，构建完整指标历史（综合曲线用）
+        cpu_now = self.meter.cpu_percent()
+        mem_now = self.meter.mem_percent()
+        cpu_pwr_now = self.cpu_power.read()
+        pct_now = t.get("percent") if st != "idle" else b.get("percent")
+        pwr_now = t.get("power_w") if st != "idle" else b.get("power_w")
+        now = time.time()
+        if self._hist_t0 is None:
+            self._hist_t0 = now
+        self._history.append([
+            round(now - self._hist_t0, 1),
+            round(pct_now, 1) if pct_now is not None else None,
+            round(abs(pwr_now), 2) if pwr_now is not None else None,
+            round(cpu_now, 1),
+            round(cpu_pwr_now, 2) if cpu_pwr_now is not None else None,
+            round(mem_now, 1),
+        ])
+        if len(self._history) > 420:
+            del self._history[:-420]
+
+        pts = self._history
         pws = [p[2] for p in pts if len(p) > 2 and p[2] is not None and p[2] > 0]
         self.v_avg.setText(f"{sum(pws) / len(pws):.1f} W" if pws else "--")
         self.v_samples.setText(str(t.get("samples") or 0))
+        self.v_cpu.setText(f"{cpu_now:.0f}%")
+        self.v_mem.setText(f"{mem_now:.0f}%")
+        self.v_cpu_power.setText(f"{cpu_pwr_now:.1f} W" if cpu_pwr_now is not None else "--")
         gv = self.gpu.read()
         self.v_gpu.setText(f"{gv:.0f}%" if gv is not None else "--")
         self.v_state.setText({"idle": "空闲", "running": "测试中", "done": "已完成"}.get(st, st))
 
         # 进度
         if st == "running" and t.get("percent") is not None:
+            low_stop = bool(t.get("low_batt_stop", True))
             start = t.get("start_percent") if t.get("start_percent") is not None else 100.0
             stop = t.get("stop_at") if t.get("stop_at") is not None else 5.0
-            frac = (start - t["percent"]) / max(1e-6, start - stop)
+            goal = stop if low_stop else 0.0
+            frac = (start - t["percent"]) / max(1e-6, start - goal)
             frac = max(0.0, min(1.0, frac))
             self.progress.setValue(int(frac * 100))
-            self.lbl_progress.setText(
-                f"电量 {t['percent']:.1f}% · 目标 {stop:.0f}% · 已采样 {t.get('samples') or 0} 点"
-            )
+            target_txt = f"目标 {stop:.0f}%" if low_stop else "目标 耗尽（低电量自动停止已关闭）"
+            sim = t.get("sim") or {}
+            real = t.get("real") or {}
+            if sim:
+                line = (f"第 {sim.get('round')} 轮 · {sim.get('index')}/{sim.get('count')} {sim.get('label')} · "
+                        f"本段 {float(sim.get('elapsed') or 0):.0f}/{float(sim.get('total') or 0):.0f} 秒 · "
+                        f"电量 {t['percent']:.1f}% · {target_txt}")
+                if sim.get("detail"):
+                    line += f"\n{sim.get('detail')}"
+                self.lbl_progress.setText(line)
+            elif real:
+                self.lbl_progress.setText(
+                    f"电量 {t['percent']:.1f}% · {target_txt} · 真实负载 {real.get('detail') or real.get('label') or ''}"
+                )
+            else:
+                self.lbl_progress.setText(
+                    f"电量 {t['percent']:.1f}% · {target_txt} · 已采样 {t.get('samples') or 0} 点"
+                )
         elif st == "done":
             res = t.get("result") or {}
             sm = res.get("summary") or {}
@@ -1072,14 +1378,28 @@ class MainWindow(QMainWindow):
         val = None
         if pts:
             row = pts[-1]
-            if self._metric == "percent" and len(row) > 1:
-                val = (row[1], "%")
-            elif self._metric == "power" and len(row) > 2:
-                val = (row[2], "W")
+            col_map = {"percent": (1, "%"), "power": (2, "W"), "cpu": (3, "%"),
+                       "cpu_power": (4, "W"), "mem": (5, "%")}
+            if self._metric in col_map:
+                idx, unit = col_map[self._metric]
+                if len(row) > idx and row[idx] is not None:
+                    val = (row[idx], unit)
+            elif self._metric == "overview":
+                # 综合：显示最新电量 / 功率 / CPU / 功耗 / 内存
+                parts = []
+                if len(row) > 1 and row[1] is not None:
+                    parts.append(f"电量 {row[1]:.0f}%")
+                if len(row) > 2 and row[2] is not None:
+                    parts.append(f"功率 {row[2]:.1f}W")
+                if len(row) > 3 and row[3] is not None:
+                    parts.append(f"CPU {row[3]:.0f}%")
+                if len(row) > 4 and row[4] is not None:
+                    parts.append(f"CPU功耗 {row[4]:.1f}W")
+                if len(row) > 5 and row[5] is not None:
+                    parts.append(f"内存 {row[5]:.0f}%")
+                self.lbl_chart_latest.setText(" · ".join(parts))
         if val and val[0] is not None:
             self.lbl_chart_latest.setText(f"最新 {val[0]:.1f} {val[1]}")
-        else:
-            self.lbl_chart_latest.setText("")
 
         # 完成提示（只提示一次）
         if st == "done" and self._last_status == "running":
@@ -1106,12 +1426,39 @@ class MainWindow(QMainWindow):
             self.gpu.close()
         except Exception:
             pass
+        try:
+            self.cpu_power.close()
+        except Exception:
+            pass
         ev.accept()
 
 
 # --------------------------------------------------------------------------
 # 入口
 # --------------------------------------------------------------------------
+_CURRENT_THEME = "dark"
+
+
+def _apply_theme(app: QApplication, theme: str) -> None:
+    """应用明亮 / 黑暗主题：更新 QPalette 与 QSS。"""
+    global _CURRENT_THEME
+    theme = theme if theme in _THEMES else "dark"
+    _CURRENT_THEME = theme
+    c = _THEMES[theme]
+    pal = app.palette()
+    pal.setColor(QPalette.ColorRole.Window, QColor(c["bg"]))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor(c["text"]))
+    pal.setColor(QPalette.ColorRole.Base, QColor(c["input"]))
+    pal.setColor(QPalette.ColorRole.Text, QColor(c["text"]))
+    pal.setColor(QPalette.ColorRole.Button, QColor(c["btn"]))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor(c["text"]))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor(c["sel"]))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(c["faint"]))
+    app.setPalette(pal)
+    app.setStyleSheet(_qss(theme))
+
+
 def main(api: Optional[GuiApi] = None) -> int:
     try:
         app = QApplication.instance() or QApplication(sys.argv)
@@ -1119,30 +1466,30 @@ def main(api: Optional[GuiApi] = None) -> int:
         sys.stderr.write(f"无法初始化 Qt：{exc}\n")
         return 1
 
+    # 高分屏 / 缩放自适应：启用 Qt 自带的高 DPI 缩放，防止小屏字体挤压
+    if hasattr(Qt, "AA_EnableHighDpiScaling"):
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    if hasattr(Qt, "AA_UseHighDpiPixmaps"):
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 9))
     icon = _res_path("assets", "battlab.ico")
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
 
-    pal = app.palette()
-    pal.setColor(QPalette.ColorRole.Window, QColor(C_BG))
-    pal.setColor(QPalette.ColorRole.WindowText, QColor(C_TEXT))
-    pal.setColor(QPalette.ColorRole.Base, QColor("#0d1830"))
-    pal.setColor(QPalette.ColorRole.Text, QColor(C_TEXT))
-    pal.setColor(QPalette.ColorRole.Button, QColor("#1a2947"))
-    pal.setColor(QPalette.ColorRole.ButtonText, QColor(C_TEXT))
-    pal.setColor(QPalette.ColorRole.Highlight, QColor("#1d4ed8"))
-    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(C_FAINT))
-    app.setPalette(pal)
-    app.setStyleSheet(_QSS)
+    _apply_theme(app, os.environ.get("BATTLAB_THEME", "dark"))
 
     api = api or GuiApi()
     if os.environ.get("BATTLAB_VIRTUAL") == "1" and not api.use_virtual:
         api.set_virtual_battery(True)     # 开发 / 自检：强制虚拟电池模式
     api.start_poller()
     win = MainWindow(api)
+    pre = os.environ.get("BATTLAB_UI_PROFILE")   # 开发 / 自检：预选测试场景（如 sim）
+    if pre:
+        idx = win.cb_profile.findData(pre)
+        if idx >= 0:
+            win.cb_profile.setCurrentIndex(idx)
     win.show()
 
     # 开发自检：设置 BATTLAB_SHOT=<png 路径> 时自动截一张窗口图并退出

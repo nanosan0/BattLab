@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BattLab Web 负载</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #070b16; color: #dbe6ff;
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 0; opacity: .85; }
+  #ui { position: relative; z-index: 1; display: grid; grid-template-columns: 1.15fr .85fr;
+    grid-template-rows: auto 1fr; gap: 14px; height: 100%; padding: 16px 18px; pointer-events: none; }
+  #head { grid-column: 1 / 3; display: flex; align-items: center; gap: 12px;
+    background: rgba(10, 18, 36, .72); border: 1px solid rgba(120, 160, 255, .25);
+    border-radius: 14px; padding: 10px 16px; backdrop-filter: blur(8px); }
+  #head .dot { width: 9px; height: 9px; border-radius: 50%; background: #34d399; box-shadow: 0 0 10px #34d399; }
+  #head h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  #head .sub { font-size: 12px; color: #8fa3c8; margin-left: auto; font-variant-numeric: tabular-nums; }
+  #feedwrap, #side { background: rgba(10, 18, 36, .68); border: 1px solid rgba(120, 160, 255, .22);
+    border-radius: 14px; overflow: hidden; backdrop-filter: blur(8px); position: relative; }
+  #feedwrap h2, #side h2 { margin: 0; padding: 10px 14px; font-size: 12px; font-weight: 600;
+    color: #9fb4dc; border-bottom: 1px solid rgba(120, 160, 255, .16); letter-spacing: .5px; }
+  #feed { height: calc(100% - 38px); overflow: hidden; padding: 8px 12px; }
+  .card { display: flex; gap: 12px; padding: 10px 8px; margin-bottom: 8px; border-radius: 10px;
+    background: rgba(30, 48, 84, .55); border: 1px solid rgba(120, 160, 255, .12); }
+  .av { flex: 0 0 40px; width: 40px; height: 40px; border-radius: 10px;
+    background: linear-gradient(135deg, #3b82f6, #a855f7); opacity: .9; }
+  .body { flex: 1; min-width: 0; }
+  .t { font-size: 12.5px; font-weight: 600; color: #e2ebff; margin-bottom: 5px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  .s { font-size: 11.5px; color: #8ea3c9; line-height: 1.5; }
+  .s i { display: inline-block; height: 8px; border-radius: 4px; background: rgba(148, 176, 230, .35);
+    margin-right: 6px; vertical-align: middle; }
+  #side { display: flex; flex-direction: column; gap: 0; }
+  #side .inner { padding: 12px; display: flex; flex-direction: column; gap: 12px; height: calc(100% - 38px); }
+  #c2d { width: 100%; height: 230px; border-radius: 10px; background: rgba(5, 10, 22, .55);
+    border: 1px solid rgba(120, 160, 255, .15); }
+  #stage { position: relative; flex: 1; border-radius: 10px; overflow: hidden;
+    background: rgba(5, 10, 22, .5); border: 1px solid rgba(120, 160, 255, .15); }
+  .blob { position: absolute; border-radius: 42% 58% 60% 40% / 45% 42% 58% 55%;
+    filter: blur(2px); mix-blend-mode: screen; opacity: .8; }
+  .b1 { width: 150px; height: 150px; left: 8%; top: 12%;
+    background: radial-gradient(circle at 35% 35%, #38bdf8, #6366f1 60%, transparent 75%);
+    animation: spin1 9s linear infinite; }
+  .b2 { width: 130px; height: 130px; right: 10%; top: 30%;
+    background: radial-gradient(circle at 60% 35%, #f472b6, #a855f7 60%, transparent 75%);
+    animation: spin2 7s linear infinite reverse; }
+  .b3 { width: 110px; height: 110px; left: 32%; bottom: 10%;
+    background: radial-gradient(circle at 50% 50%, #34d399, #0ea5e9 60%, transparent 75%);
+    animation: spin3 11s linear infinite; }
+  .shimmer { position: absolute; left: 6%; right: 6%; top: 50%; height: 16px; border-radius: 8px;
+    background: linear-gradient(90deg, transparent, rgba(190, 215, 255, .55), transparent);
+    background-size: 220% 100%; animation: shimmer 1.6s linear infinite; }
+  @keyframes spin1 { 0% { transform: translate(0,0) rotate(0) scale(1); } 50% { transform: translate(70px, 46px) rotate(180deg) scale(1.25); } 100% { transform: translate(0,0) rotate(360deg) scale(1); } }
+  @keyframes spin2 { 0% { transform: translate(0,0) rotate(0) scale(1.1); } 50% { transform: translate(-64px, 38px) rotate(160deg) scale(.85); } 100% { transform: translate(0,0) rotate(360deg) scale(1.1); } }
+  @keyframes spin3 { 0% { transform: translate(0,0) rotate(0) scale(.9); } 50% { transform: translate(46px, -52px) rotate(200deg) scale(1.2); } 100% { transform: translate(0,0) rotate(360deg) scale(.9); } }
+  @keyframes shimmer { 0% { background-position: 220% 0; } 100% { background-position: -220% 0; } }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="ui">
+  <div id="head">
+    <span class="dot"></span>
+    <h1>BattLab 真实浏览器负载 · 本地页面（离线 · 可复现）</h1>
+    <span class="sub" id="hud">初始化…</span>
+  </div>
+  <div id="feedwrap">
+    <h2>资讯信息流 · 自动滚动 / 排版重绘</h2>
+    <div id="feed"></div>
+  </div>
+  <div id="side">
+    <h2>Canvas / CSS 合成动画</h2>
+    <div class="inner">
+      <canvas id="c2d"></canvas>
+      <div id="stage">
+        <div class="blob b1"></div>
+        <div class="blob b2"></div>
+        <div class="blob b3"></div>
+        <div class="shimmer"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+window.addEventListener('error', function (e) { window.__err = String(e.message || e.error); });
+(function () {
+  'use strict';
+  // ---------- WebGL 全屏着色器（主要 GPU 负载） ----------
+  var glc = document.getElementById('gl');
+  var gl = glc.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' })
+        || glc.getContext('experimental-webgl');
+  var glOK = false, uni = {};
+  if (gl) {
+    var vsrc = 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }';
+    var fsrc = [
+      'precision highp float;',
+      'uniform vec2 res; uniform float t;',
+      'void main(){',
+      '  vec2 uv = (gl_FragCoord.xy - 0.5 * res) / res.y;',
+      '  vec2 p = uv; float v = 0.0;',
+      '  for (int i = 0; i < 32; i++) {',
+      '    float fi = float(i);',
+      '    float a = t * (0.25 + fi * 0.031) + fi * 0.7;',
+      '    p = mat2(cos(a), -sin(a), sin(a), cos(a)) * p * 1.38 + vec2(sin(t * 0.6 + fi), cos(t * 0.47 + fi)) * 0.42;',
+      '    v += sin(p.x * 3.4 + t * 0.9) * cos(p.y * 3.1 - t * 0.7) / (1.0 + fi * 0.28);',
+      '  }',
+      '  vec3 col = 0.5 + 0.45 * cos(vec3(v * 2.1, v * 2.1 + 2.0, v * 2.1 + 4.1));',
+      '  float vig = 1.0 - 0.45 * dot(uv, uv);',
+      '  gl_FragColor = vec4(col * vig * 0.62, 1.0);',
+      '}'
+    ].join('\n');
+    function sh(type, src) {
+      var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { return null; }
+      return s;
+    }
+    var vs = sh(gl.VERTEX_SHADER, vsrc), fs = sh(gl.FRAGMENT_SHADER, fsrc);
+    if (vs && fs) {
+      var prog = gl.createProgram();
+      gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+      if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.useProgram(prog);
+        var buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+        var loc = gl.getAttribLocation(prog, 'p');
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+        uni.res = gl.getUniformLocation(prog, 'res');
+        uni.t = gl.getUniformLocation(prog, 't');
+        glOK = true;
+      }
+    }
+  }
+  var DPR = Math.min(window.devicePixelRatio || 1, 1);
+  function resizeGL() {
+    glc.width = Math.max(1, Math.round(window.innerWidth * DPR));
+    glc.height = Math.max(1, Math.round(window.innerHeight * DPR));
+    if (glOK) { gl.viewport(0, 0, glc.width, glc.height); gl.uniform2f(uni.res, glc.width, glc.height); }
+  }
+  window.addEventListener('resize', resizeGL);
+  resizeGL();
+
+  // ---------- Canvas 2D 粒子与折线 ----------
+  var c2 = document.getElementById('c2d'), ctx = c2.getContext('2d');
+  function fit2D() {
+    c2.width = Math.max(200, Math.round(c2.clientWidth * DPR));
+    c2.height = Math.max(120, Math.round(c2.clientHeight * DPR));
+  }
+  fit2D(); window.addEventListener('resize', fit2D);
+  var R = 20261227;
+  function rnd() { R = (R * 1664525 + 1013904223) >>> 0; return R / 4294967296; }
+  var parts = [];
+  for (var i = 0; i < 260; i++) {
+    parts.push({ x: rnd(), y: rnd(), vx: (rnd() - 0.5) * 0.004, vy: (rnd() - 0.5) * 0.004, r: 1 + rnd() * 2.4, h: 180 + rnd() * 140 });
+  }
+  var wave = new Float32Array(120);
+  for (var w = 0; w < wave.length; w++) wave[w] = rnd();
+
+  // ---------- 信息流 DOM（滚动 + 重排） ----------
+  var feed = document.getElementById('feed');
+  var N = 90, cards = [], items = [];
+  for (var k = 0; k < N; k++) {
+    var d = document.createElement('div'); d.className = 'card';
+    d.innerHTML = '<div class="av"></div><div class="body"><div class="t"></div>' +
+      '<div class="s"><i style="width:' + (30 + Math.floor(rnd() * 40)) + '%"></i>' +
+      '<i style="width:' + (20 + Math.floor(rnd() * 50)) + '%"></i>' +
+      '<i style="width:' + (10 + Math.floor(rnd() * 30)) + '%"></i></div></div>';
+    feed.appendChild(d); cards.push(d);
+    items.push({ t: '资讯条目 ' + (k + 1) + ' · 本地离线内容', n: 0 });
+  }
+  function paintCard(i) {
+    var it = items[i % N];
+    cards[i % N].querySelector('.t').textContent = it.t + ' #' + it.n;
+  }
+  for (var p = 0; p < N; p++) paintCard(p);
+
+  // ---------- 主循环 + 统计 ----------
+  var frames = 0, fps = 0, lastFpsT = performance.now(), fpsWin = 0, scrollTop = 0;
+  var hud = document.getElementById('hud');
+  var titleT = 0;
+  var lastWork = 0;
+  function loop(now) {
+    requestAnimationFrame(loop);
+    if (now - lastWork < 15.5) return;   // 固定约 60 fps，跨屏幕刷新率可复现
+    lastWork = now;
+    frames++; fpsWin++;
+    var t = now / 1000;
+    // WebGL
+    if (glOK) { gl.uniform1f(uni.t, t); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+    // 2D
+    var W2 = c2.width, H2 = c2.height;
+    ctx.fillStyle = 'rgba(7,11,22,0.35)'; ctx.fillRect(0, 0, W2, H2);
+    for (var i2 = 0; i2 < parts.length; i2++) {
+      var q = parts[i2];
+      q.x += q.vx; q.y += q.vy;
+      if (q.x < 0) q.x += 1; if (q.x > 1) q.x -= 1;
+      if (q.y < 0) q.y += 1; if (q.y > 1) q.y -= 1;
+      q.x += 0.0005 * Math.sin(t + i2);
+      ctx.fillStyle = 'hsla(' + q.h + ',85%,65%,0.75)';
+      ctx.beginPath(); ctx.arc(q.x * W2, q.y * H2, q.r * DPR, 0, 6.2832); ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(96,165,250,0.85)'; ctx.lineWidth = 1.5 * DPR; ctx.beginPath();
+    for (var wi = 0; wi < wave.length; wi++) {
+      var y = H2 * (0.55 + 0.28 * Math.sin(wi * 0.17 + t * 2.2) * Math.cos(t * 0.7 + wi * 0.05) + 0.12 * Math.sin(t * 3 + wi * 0.3));
+      var x = wi / (wave.length - 1) * W2;
+      if (wi === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    // 滚动 + 内容更新（触发重排）
+    scrollTop += 2.2 * DPR;
+    var maxScroll = feed.scrollHeight - feed.clientHeight;
+    if (maxScroll > 0 && scrollTop > maxScroll) scrollTop = 0;
+    feed.scrollTop = scrollTop;
+    if (frames % 6 === 0) {
+      var idx = Math.floor(rnd() * N) % N;
+      items[idx].n++;
+      if (items[idx].n > 99) { items[idx].n = 0; items[idx].t = '资讯条目 ' + (1 + Math.floor(rnd() * 999)) + ' · 更新内容'; }
+      paintCard(idx);
+      feed.appendChild(feed.firstChild); // 循环移位也有布局开销
+    }
+    // 每秒统计
+    if (now - lastFpsT >= 1000) {
+      fps = Math.round(fpsWin * 1000 / (now - lastFpsT));
+      fpsWin = 0; lastFpsT = now;
+      document.title = 'BattLab Web · ' + fps + ' fps';
+    }
+    if (now - titleT > 200) {
+      titleT = now;
+      hud.textContent = 'fps ' + fps + ' · 帧 ' + frames + ' · scroll ' + Math.round(scrollTop) + ' · WebGL ' + (glOK ? '开' : '关');
+    }
+  }
+  requestAnimationFrame(loop);
+
+  window.__blStats = function () {
+    return { fps: fps, frames: frames, scroll: Math.round(scrollTop), webgl: glOK,
+             size: glc.width + 'x' + glc.height, glRenderer: glOK ? String(gl.getParameter(gl.RENDERER)) : '' };
+  };
+})();
+</script>
+</body>
+</html>

@@ -10,7 +10,7 @@ a = Analysis(
         ('assets/battlab-icon.png', 'assets'),
         ('assets/battlab.ico', 'assets'),
     ],
-    hiddenimports=[],
+    hiddenimports=['win32com', 'win32com.client', 'pythoncom', 'pywintypes'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
