@@ -190,6 +190,82 @@ class TestReportsAndSafety(unittest.TestCase):
                 self.assertTrue(detail["summary"]["ok"])
 
 
+class TestVirtualBatteryMode(unittest.TestCase):
+    def test_toggle_and_live(self):
+        api = make_api(NoBatteryProvider())
+        self.assertFalse(api.live()["virtual"])
+        r = api.set_virtual_battery(True)
+        self.assertTrue(r["ok"], r)
+        s = api.live()
+        self.assertTrue(s["virtual"])
+        b = s["battery"]
+        self.assertTrue(b["present"])
+        self.assertTrue(b["simulated"])
+        self.assertEqual(b["status"], "discharging")
+        self.assertIn("虚拟", b["status_text"])
+        self.assertAlmostEqual(b["percent"], 100.0, places=0)
+        self.assertAlmostEqual(b["health_pct"], 90.0, places=1)
+        self.assertEqual(b["cycle_count"], gui.VirtualBattery.CYCLE_COUNT)
+
+        # 关掉后恢复真实数据源（无电池）
+        self.assertTrue(api.set_virtual_battery(False)["ok"])
+        s2 = api.live()
+        self.assertFalse(s2["virtual"])
+        self.assertFalse(s2["battery"]["present"])
+
+    def test_toggle_rejected_while_running(self):
+        api = make_api(NoBatteryProvider())
+        api.test["status"] = "running"
+        r = api.set_virtual_battery(True)
+        self.assertFalse(r["ok"])
+        self.assertIn("测试进行中", r["error"])
+
+    def test_no_battery_error_mentions_option(self):
+        api = make_api(NoBatteryProvider())
+        r = api.test_start({"profile": "idle"})
+        self.assertFalse(r["ok"])
+        self.assertIn("未检测到电池", r["error"])
+        self.assertIn("跳过电池检测", r["error"])
+
+    def test_virtual_test_flow_and_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(NoBatteryProvider())
+                self.assertTrue(api.set_virtual_battery(True)["ok"])
+                api.provider.SPEED = 120.0        # 测试用加速：每秒真实时间少约 0.6% 电量
+                r = api.test_start({"profile": "idle", "interval": 1, "stop_at": 5})
+                self.assertTrue(r["ok"], r)
+                time.sleep(3.3)                   # 让测试线程采到 4 个点再手动停止
+                api.test_stop()
+                api.test["thread"].join(timeout=25)
+
+                self.assertEqual(api.test["status"], "done")
+                res = api.test["result"]
+                self.assertTrue(res["simulated"])
+                self.assertEqual(res["stop_status"], "interrupted")
+                self.assertTrue(res["summary"]["ok"], res["summary"])
+
+                run_dir = Path(tmp) / res["run_id"]
+                meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+                self.assertTrue(meta["simulated"])
+                self.assertEqual(meta["source"], "gui-virtual")
+                self.assertIn("虚拟电池", meta["name"])
+                html = (run_dir / "report.html").read_text(encoding="utf-8")
+                self.assertIn("虚拟电池（模拟数据）", html)
+                self.assertTrue(any("跳过电池检测" in ln for ln in api.test["log"]))
+
+                reports = api.list_reports()
+                self.assertEqual(len(reports), 1)
+                self.assertTrue(reports[0]["simulated"])
+                detail = api.report_detail(res["run_id"])
+                self.assertTrue(detail["meta"]["simulated"])
+
+                # 复位：虚拟电池重新充满，可再测一次
+                self.assertEqual(api.test_reset()["ok"], True)
+                self.assertEqual(api.test["status"], "idle")
+                self.assertAlmostEqual(api.live()["battery"]["percent"], 100.0, places=0)
+
+
 class TestMonitor(unittest.TestCase):
     def test_toggle(self):
         api = make_api(FakeProvider())

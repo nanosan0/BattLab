@@ -17,6 +17,7 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any, Dict, Optional
 
@@ -550,6 +551,121 @@ class DarwinProvider(BatteryProvider):
         info["model"] = self._int(vals, "BatterySerialNumber") and str(self._int(vals, "BatterySerialNumber"))
         self._static = info
         return info
+
+
+# --------------------------------------------------------------------------
+# 虚拟电池（无电池时跳过检测，跑通测试流程）
+# --------------------------------------------------------------------------
+class _FILETIME64(ctypes.Structure):
+    _fields_ = [("lo", ctypes.c_uint32), ("hi", ctypes.c_uint32)]
+
+    def value(self) -> int:
+        return (self.hi << 32) | self.lo
+
+
+class _CpuSampler:
+    """CPU 总占用率采样（0~1）。Windows 用 GetSystemTimes，其它平台给估算值。"""
+
+    def __init__(self) -> None:
+        self._prev: Optional[tuple] = None
+
+    def fraction(self) -> float:
+        if os.name != "nt":
+            return 0.15
+        try:
+            k32 = ctypes.windll.kernel32
+            idle, kern, user = _FILETIME64(), _FILETIME64(), _FILETIME64()
+            if not k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+                return 0.15
+            cur = (idle.value(), kern.value(), user.value())
+        except Exception:
+            return 0.15
+        prev, self._prev = self._prev, cur
+        if prev is None:
+            return 0.15
+        di, dk, du = cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]
+        total = dk + du
+        if total <= 0:
+            return 0.15
+        return max(0.0, min(1.0, 1.0 - di / total))
+
+
+class VirtualBattery(BatteryProvider):
+    """虚拟电池：本机没有电池时，跳过检测用它跑通完整测试流程。
+
+    * 初始 100%，满充 54 Wh / 设计 60 Wh（健康度 90%），循环 186 次
+    * 放电功率 = 基础功耗 + CPU 占用率 × 增量（约 5 W ~ 27 W）
+    * 时间 60× 加速：Reading.ts 走虚拟时钟（owns_ts=True），
+      几分钟真实时间就能跑完一次“数小时”的续航测试
+    数据全部是模拟值，仅用于体验流程 / 演示，不代表任何真实电池。
+    """
+
+    source = "virtual"
+    owns_ts = True          # Reading.ts 为虚拟时钟，Recorder 不再覆盖
+
+    DESIGN_WH = 60.0
+    FULL_WH = 54.0
+    CYCLE_COUNT = 186
+    BASE_W = 5.0            # CPU 几乎空闲时的整机功耗
+    MAX_W = 27.0            # CPU 满载时的整机功耗
+    SPEED = 60.0            # 虚拟时间倍率：1 秒真实时间 = 60 秒虚拟时间
+
+    def __init__(self, start_percent: float = 100.0) -> None:
+        self._lock = threading.Lock()
+        self._cpu = _CpuSampler()
+        self._cpu_frac = 0.12
+        pct = max(0.0, min(100.0, float(start_percent)))
+        self._remaining_wh = self.FULL_WH * pct / 100.0
+        self.held = False           # True 时暂停放电（界面空闲态用；测试开始时恢复放电）
+        self._last_real = time.time()
+        self._vts = self._last_real
+        self._static: Dict[str, Any] = {
+            "design_wh": self.DESIGN_WH,
+            "full_charge_wh": self.FULL_WH,
+            "cycle_count": self.CYCLE_COUNT,
+            "manufacturer": "BattLab",
+            "model": "虚拟电池（模拟）",
+            "chemistry": 5,
+            "chemistry_desc": "锂离子 (Li-ion)",
+        }
+
+    def _power(self) -> float:
+        return self.BASE_W + self._cpu_frac * (self.MAX_W - self.BASE_W)
+
+    def read(self) -> Reading:
+        with self._lock:
+            now = time.time()
+            dt = max(0.0, min(5.0, now - self._last_real))
+            self._last_real = now
+            self._cpu_frac = self._cpu_frac * 0.65 + self._cpu.fraction() * 0.35
+            power = self._power()
+            self._vts += dt * self.SPEED
+            if not self.held:
+                # 按虚拟时间（SPEED 倍）消耗能量；held 时暂停放电
+                self._remaining_wh = max(0.0, self._remaining_wh - power * self.SPEED * dt / 3600.0)
+            pct = self._remaining_wh / self.FULL_WH * 100.0
+            volt = 10.8 + 1.5 * pct / 100.0            # 3 串锂电 10.8 ~ 12.3 V
+            temp = 31.0 + self._cpu_frac * 16.0
+            return Reading(
+                ts=self._vts,
+                percent=round(pct, 2),
+                ac_online=False,
+                charging=False,
+                discharging=True,
+                power_w=round(power, 2),
+                voltage_v=round(volt, 2),
+                current_a=round(power / volt, 3),
+                remaining_wh=round(self._remaining_wh, 3),
+                full_charge_wh=self.FULL_WH,
+                design_wh=self.DESIGN_WH,
+                cycle_count=self.CYCLE_COUNT,
+                temp_c=round(temp, 1),
+                present=True,
+                source=self.source,
+            )
+
+    def static_info(self) -> Dict[str, Any]:
+        return dict(self._static)
 
 
 # --------------------------------------------------------------------------

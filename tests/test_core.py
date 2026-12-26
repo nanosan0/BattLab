@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 from battlab.analyzer import analyze, linear_fit, _longest_discharge_segment
 from battlab.demo import make_demo_readings
-from battlab.providers import create_provider
+from battlab.providers import VirtualBattery, create_provider
 from battlab.readings import Reading, read_csv, write_csv
 from battlab.report import line_chart, render_report, _nice_bounds
 from battlab.stress import LoadGenerator
@@ -205,6 +205,58 @@ class TestProvider(unittest.TestCase):
         self.assertIsNotNone(r.power_w)
         self.assertIsNotNone(r.remaining_wh)
         self.assertIsNotNone(r.temp_c)
+
+
+class TestVirtualBattery(unittest.TestCase):
+    def test_initial_state(self):
+        v = VirtualBattery()
+        r = v.read()
+        self.assertTrue(r.present)
+        self.assertEqual(r.source, "virtual")
+        self.assertTrue(v.owns_ts)
+        self.assertTrue(r.discharging)
+        self.assertIs(r.ac_online, False)
+        self.assertAlmostEqual(r.percent, 100.0, places=1)
+        self.assertAlmostEqual(r.full_charge_wh, 54.0, places=2)
+        self.assertAlmostEqual(r.design_wh, 60.0, places=2)
+        self.assertGreaterEqual(r.power_w, VirtualBattery.BASE_W)
+        self.assertLessEqual(r.power_w, VirtualBattery.MAX_W)
+        self.assertGreater(r.voltage_v, 10.0)
+        self.assertAlmostEqual(r.current_a, r.power_w / r.voltage_v, places=2)
+        st = v.static_info()
+        self.assertIn("虚拟电池", st["model"])
+        self.assertEqual(st["cycle_count"], VirtualBattery.CYCLE_COUNT)
+
+    def test_discharge_and_virtual_clock(self):
+        v = VirtualBattery()
+        r0 = v.read()
+        v._last_real -= 5.0                 # 模拟过去 5 秒真实时间
+        r1 = v.read()
+        self.assertLess(r1.percent, r0.percent)   # 电量下降
+        self.assertGreater(r1.percent, 85.0)      # 60× 加速下 5 秒约掉 1%~3%
+        self.assertAlmostEqual(r1.ts - r0.ts, 5.0 * v.SPEED, places=3)
+        self.assertGreater(r1.remaining_wh, 0.0)
+        self.assertAlmostEqual(r1.remaining_wh, 54.0 * r1.percent / 100.0, places=2)
+
+    def test_held_pauses_drain(self):
+        v = VirtualBattery()
+        v.held = True
+        r0 = v.read()
+        v._last_real -= 5.0
+        r1 = v.read()
+        self.assertAlmostEqual(r1.percent, r0.percent, places=3)   # 暂停放电：电量不变
+        self.assertGreater(r1.ts, r0.ts)                           # 时钟仍然前进
+        v.held = False
+        v._last_real -= 5.0
+        self.assertLess(v.read().percent, r1.percent)              # 恢复放电
+
+    def test_drain_to_empty_is_clamped(self):
+        v = VirtualBattery(start_percent=1.0)
+        v._last_real -= 5.0
+        r = v.read()
+        self.assertEqual(r.percent, 0.0)
+        self.assertGreaterEqual(r.remaining_wh, 0.0)
+        self.assertTrue(r.discharging)
 
 
 class TestFormat(unittest.TestCase):

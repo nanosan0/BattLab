@@ -27,7 +27,7 @@ from .monitor import (
     KeepAwake, Recorder, host_summary, load_meta, save_summary,
     set_brightness, write_meta,
 )
-from .providers import BatteryProvider, create_provider
+from .providers import BatteryProvider, VirtualBattery, create_provider
 from .readings import CSV_FIELDS, Reading, read_csv, write_csv
 from .report import render_report
 from .stress import PROFILES, LoadGenerator
@@ -210,10 +210,12 @@ def cmd_info(args: argparse.Namespace) -> int:
 # monitor
 # --------------------------------------------------------------------------
 def cmd_monitor(args: argparse.Namespace) -> int:
-    provider = create_provider()
+    provider = VirtualBattery() if getattr(args, "virtual_battery", False) else create_provider()
     r0 = provider.read()
     if not r0.present:
-        print(f"未检测到电池，无法监控。可用 `{_cmd_hint()} demo` 预览报告效果。")
+        print("未检测到电池，无法监控。")
+        print(f"可用 `{_cmd_hint()} monitor --virtual-battery` 看虚拟电池（模拟数据），"
+              f"或用 `{_cmd_hint()} demo` 预览报告效果。")
         return 2
 
     tty = sys.stdout.isatty()
@@ -235,7 +237,8 @@ def cmd_monitor(args: argparse.Namespace) -> int:
     try:
         while True:
             r = provider.read()
-            r.ts = time.time()
+            if not getattr(provider, "owns_ts", False):
+                r.ts = time.time()
             if writer is not None:
                 writer.writerow(r.row(start_ts))
                 fh.flush()
@@ -264,12 +267,16 @@ def cmd_monitor(args: argparse.Namespace) -> int:
 # test
 # --------------------------------------------------------------------------
 def cmd_test(args: argparse.Namespace) -> int:
-    provider = create_provider()
+    virtual = bool(getattr(args, "virtual_battery", False))
+    provider = VirtualBattery() if virtual else create_provider()
+    if virtual and getattr(args, "virtual_speed", None):
+        provider.SPEED = max(1.0, float(args.virtual_speed))
     first = provider.read()
 
     if not first.present:
         print("未检测到电池，无法进行续航测试。")
-        print(f"可以先用 `{_cmd_hint()} demo` 预览报告效果，或运行 `{_cmd_hint()} doctor` 排查。")
+        print(f"可以加 --virtual-battery 跳过电池检测、用虚拟电池（模拟数据）跑通完整流程，"
+              f"或运行 `{_cmd_hint()} demo` 预览报告。")
         return 2
     if first.ac_online is True and not args.force:
         print("检测到已接通电源。续航测试需要电池供电，请拔掉电源适配器后重试（或加 --force 忽略）。")
@@ -289,7 +296,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     started = time.time()
     st = provider.static_info()
     meta: Dict[str, Any] = {
-        "name": args.name or f"{label}负载续航测试",
+        "name": args.name or f"{label}负载续航测试" + ("（虚拟电池）" if virtual else ""),
         "profile": profile,
         "profile_label": label,
         "note": args.note or "",
@@ -309,16 +316,25 @@ def cmd_test(args: argparse.Namespace) -> int:
         "design_wh": st.get("design_wh"),
         "full_charge_wh": st.get("full_charge_wh"),
         "static": st,
+        "source": "cli-virtual" if virtual else "cli",
+        "simulated": bool(virtual),
     }
+    if virtual:
+        meta["virtual_speed"] = provider.SPEED
 
     print(f"BattLab {__version__} · 续航测试")
     print(LINE)
+    if virtual:
+        print(f"  虚拟电池   已跳过电池检测 · 模拟数据 · {provider.SPEED:g}× 加速（不代表真实电池）")
     print(f"  负载档位   {label} — {PROFILES.get(profile, {}).get('desc', '自定义负载')}")
     print(f"  采样间隔   {args.interval} 秒")
     print(f"  停止条件   电量 ≤ {args.stop_at}%  或  {args.max_hours} 小时")
     print(f"  初始电量   {first.percent:.1f}%   初始功率 {num(first.power_w, 1, 'W')}")
     print(LINE)
-    print("  请断开电源适配器；保持屏幕亮度、Wi-Fi、后台程序不变。")
+    if virtual:
+        print(f"  [虚拟电池] 未使用真实电池，电量与功率为模拟值；时间轴 {provider.SPEED:g}× 加速，仅用于体验完整流程。")
+    else:
+        print("  请断开电源适配器；保持屏幕亮度、Wi-Fi、后台程序不变。")
     print("  测试中请勿合盖或运行其它大负载程序；按 Ctrl+C 可提前结束并生成报告。")
     if args.brightness is not None:
         ok, msg = set_brightness(args.brightness)
@@ -339,10 +355,12 @@ def cmd_test(args: argparse.Namespace) -> int:
         with KeepAwake():
             load.start()
             try:
+                t0_ts: Optional[float] = None
                 while True:
                     r = rec.sample()
-                    now = time.time()
-                    elapsed = now - started
+                    if t0_ts is None:
+                        t0_ts = r.ts
+                    elapsed = max(0.0, r.ts - t0_ts)   # 虚拟电池为加速后的模拟时间
 
                     # ---- 终止判断 ----
                     if not args.force and r.ac_online is True and elapsed > 3:
@@ -390,6 +408,8 @@ def cmd_test(args: argparse.Namespace) -> int:
     print()
     print(f"测试结束：{stop_reason}")
     _print_summary(summary, report_path)
+    if virtual:
+        print("  ! 本报告由虚拟电池（模拟数据）生成，不代表任何真实设备的电池表现。")
     if args.open:
         _open_file(report_path)
     return 0
@@ -533,6 +553,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-i", "--interval", type=float, default=2.0, help="采样间隔秒数（默认 2）")
     p.add_argument("-d", "--duration", type=float, default=0, help="持续秒数，0 表示直到 Ctrl+C")
     p.add_argument("--csv", help="同时把采样保存为 CSV")
+    p.add_argument("--virtual-battery", "--skip-battery-check", action="store_true", dest="virtual_battery",
+                   help="跳过电池检测：用虚拟电池（模拟数据，60× 加速）体验监控/测试")
     p.set_defaults(func=cmd_monitor)
 
     # test
@@ -551,6 +573,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", default="", help="备注（如环境、条件）")
     p.add_argument("-o", "--out", default="runs", help="输出目录（默认 runs）")
     p.add_argument("--force", action="store_true", help="忽略“已接通电源”检查")
+    p.add_argument("--virtual-battery", "--skip-battery-check", action="store_true", dest="virtual_battery",
+                   help="跳过电池检测：用虚拟电池（模拟数据）跑通完整测试流程")
+    p.add_argument("--virtual-speed", type=float, default=None, metavar="N",
+                   help="虚拟电池时间加速倍率（默认 60，配合 --virtual-battery）")
     p.add_argument("--open", action="store_true", help="结束后自动打开报告")
     p.set_defaults(func=cmd_test)
 
@@ -585,6 +611,7 @@ _MENU = """
    5  续航测试 · 空闲负载
    6  预览报告（模拟数据，不需要电池）
    7  环境自检
+   8  虚拟电池续航测试（跳过电池检测，模拟数据，无电池可用，约 3 分钟）
    0  退出
 """
 
@@ -613,7 +640,7 @@ def interactive_menu() -> int:
     while True:
         print(_MENU)
         try:
-            choice = input("  请选择 [0-7]: ").strip()
+            choice = input("  请选择 [0-8]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
@@ -628,10 +655,11 @@ def interactive_menu() -> int:
             "5": ["test", "--profile", "idle"],
             "6": ["demo", "--open"],
             "7": ["doctor"],
+            "8": ["test", "--profile", "office", "--virtual-battery"],
         }
         argv = routes.get(choice)
         if not argv:
-            print("  无效选择，请输入 0-7 的数字。")
+            print("  无效选择，请输入 0-8 的数字。")
             continue
         try:
             main(argv)

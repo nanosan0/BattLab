@@ -288,6 +288,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
     meta = meta or {}
     generated = datetime.now().strftime("%Y-%m-%d %H:%M")
     title = meta.get("name") or "笔记本续航测试报告"
+    simulated = bool(meta.get("simulated"))
 
     header = (
         '<header>'
@@ -298,7 +299,8 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
         f'<span>负载档位 <b>{esc(str(meta.get("profile_label") or meta.get("profile") or "—"))}</b></span>'
         f'<span>采样间隔 <b>{esc(str(meta.get("interval", "—")))} 秒</b></span>'
         f'<span>工具版本 <b>BattLab {esc(str(meta.get("version", "1.0.0")))}</b></span>'
-        '</div></header>'
+        + ('<span>数据来源 <b>虚拟电池（模拟数据）</b></span>' if simulated else '')
+        + '</div></header>'
     )
 
     if not summary.get("ok"):
@@ -395,7 +397,10 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
     est_html = f'<table>{_kv_rows(est_rows)}</table>'
 
     # ------------------------------------------------------------ 说明区
-    notes: List[str] = list(summary.get("notes") or [])
+    notes: List[str] = []
+    if simulated:
+        notes.append("本报告由虚拟电池（模拟数据）生成：电量与功率为模型模拟值，不代表任何真实设备的电池表现。")
+    notes.extend(summary.get("notes") or [])
     notes.append("“预计续航”是按实测放电速率线性外推得到的理论值，实际使用会因亮度、后台程序、网络环境而波动。")
     notes.append("对比不同测试时，请保持屏幕亮度、Wi-Fi 开关、电源计划和后台程序一致。")
     notes_html = "".join(f"<li>{esc(n)}</li>" for n in notes)

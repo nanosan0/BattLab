@@ -44,7 +44,12 @@ class Recorder:
         if self._writer is None:
             self.open()
         r = self.provider.read()
-        r.ts = time.time()
+        owns_ts = bool(getattr(self.provider, "owns_ts", False))
+        if not owns_ts:
+            # 虚拟电池自带虚拟时钟（加速），其余数据源用真实时间
+            r.ts = time.time()
+        elif self.count == 0:
+            self.start_ts = r.ts          # 虚拟时钟：elapsed 从第一条读数起算
         if self.start_ts is None:
             self.start_ts = r.ts
         self._writer.writerow(r.row(self.start_ts))

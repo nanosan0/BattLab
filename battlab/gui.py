@@ -1,8 +1,11 @@
 """BattLab 图形界面后端（Qt 界面直接调用）。
 
 GuiApi 供 battlab/qt_ui.py 在同进程内直接调用：
-  live() / test_start / test_stop / test_reset / list_reports / report_detail /
-  open_report / open_folder / make_demo / app_info
+  live() / set_virtual_battery / test_start / test_stop / test_reset / list_reports /
+  report_detail / open_report / open_folder / make_demo / app_info
+
+虚拟电池：set_virtual_battery(True) 时用 VirtualBattery 代替真实数据源（“跳过电池检测”），
+没有电池的机器也能跑通测试并出报告（模拟数据，60× 加速）。
 
 线程模型：
   * poller 线程：每 1 秒读取一次电池，更新 latest，并把读数追加到滚动曲线缓冲。
@@ -24,7 +27,7 @@ from . import __version__
 from .analyzer import analyze
 from .demo import make_demo_readings
 from .monitor import KeepAwake, Recorder, host_summary, save_summary, write_meta
-from .providers import create_provider
+from .providers import VirtualBattery, create_provider
 from .readings import read_csv, write_csv
 from .report import render_report
 from .stress import PROFILES, LoadGenerator
@@ -99,7 +102,7 @@ def _battery_dict(r, st: Dict[str, Any]) -> Dict[str, Any]:
             "charging": None, "discharging": None, "power_w": None, "voltage_v": None,
             "current_a": None, "remaining_wh": None, "temp_c": None,
             "full_wh": None, "design_wh": None, "cycle_count": None,
-            "health_pct": None, "eta_min": None,
+            "health_pct": None, "eta_min": None, "simulated": False,
         }
 
     percent = _num(r.percent, 1)
@@ -114,14 +117,19 @@ def _battery_dict(r, st: Dict[str, Any]) -> Dict[str, Any]:
         eta = round(r.remaining_wh / power * 60.0, 1)
     cycles = r.cycle_count if r.cycle_count is not None else st.get("cycle_count")
     key = _status_key(r)
+    simulated = getattr(r, "source", "") == "virtual"
+    status_text = _STATUS_TEXT.get(key, "未知")
+    if simulated:
+        status_text = {"discharging": "虚拟电池 · 放电中", "charging": "虚拟电池 · 充电中"}.get(
+            key, "虚拟电池（模拟）")
     return {
         "present": True, "percent": percent, "status": key,
-        "status_text": _STATUS_TEXT.get(key, "未知"),
+        "status_text": status_text,
         "ac_online": r.ac_online, "charging": r.charging, "discharging": r.discharging,
         "power_w": power, "voltage_v": _num(r.voltage_v, 3), "current_a": _num(r.current_a, 3),
         "remaining_wh": _num(r.remaining_wh, 2), "temp_c": _num(r.temp_c, 1),
         "full_wh": full, "design_wh": design, "cycle_count": cycles,
-        "health_pct": health, "eta_min": eta,
+        "health_pct": health, "eta_min": eta, "simulated": simulated,
     }
 
 
@@ -166,7 +174,9 @@ def _seg_start(s: Dict[str, Any]) -> Optional[float]:
 # --------------------------------------------------------------------------
 class GuiApi:
     def __init__(self) -> None:
-        self.provider = create_provider()
+        self._real_provider = create_provider()
+        self.provider = self._real_provider
+        self.use_virtual = False          # 跳过电池检测：使用虚拟电池
         self.lock = threading.RLock()
         self.window = None
         self.static: Dict[str, Any] = {}
@@ -198,6 +208,15 @@ class GuiApi:
         t.start()
         self._poller = t
 
+    def _refresh_static(self, prov) -> None:
+        try:
+            info = prov.static_info() or {}
+        except Exception:
+            return
+        with self.lock:
+            if prov is self.provider:
+                self.static = info
+
     def _poll_loop(self) -> None:
         # 先读一次实时数据（快），让界面尽快有内容；静态信息（WMI 查询，较慢）随后再取
         try:
@@ -206,31 +225,31 @@ class GuiApi:
                 self.latest = r
         except Exception:
             pass
-        try:
-            info = self.provider.static_info()
-            with self.lock:
-                self.static = info or {}
-        except Exception:
-            pass
+        self._refresh_static(self.provider)
         while True:
+            prov = self.provider
+            if isinstance(prov, VirtualBattery):
+                with self.lock:
+                    # 虚拟电池：只有测试进行中才放电（空闲时暂停，避免没开始就耗光）
+                    prov.held = self.test["status"] != "running"
             try:
-                r = self.provider.read()
+                r = prov.read()
             except Exception:
                 r = None
             if r is not None:
-                now = time.time()
                 with self.lock:
-                    self.latest = r
-                    # 滚动缓冲：最近约 7 分钟的读数，供界面实时曲线使用
-                    if self.monitor["t0"] is None:
-                        self.monitor["t0"] = now
-                    self.monitor["points"].append([
-                        round(now - self.monitor["t0"], 1),
-                        _num(r.percent, 1),
-                        _num(r.power_w, 2),
-                    ])
-                    if len(self.monitor["points"]) > 420:
-                        del self.monitor["points"][:-420]
+                    if prov is self.provider:
+                        self.latest = r
+                        # 滚动缓冲：最近约 7 分钟的读数，供界面实时曲线使用
+                        if self.monitor["t0"] is None:
+                            self.monitor["t0"] = r.ts
+                        self.monitor["points"].append([
+                            round(r.ts - self.monitor["t0"], 1),
+                            _num(r.percent, 1),
+                            _num(r.power_w, 2),
+                        ])
+                        if len(self.monitor["points"]) > 420:
+                            del self.monitor["points"][:-420]
             time.sleep(1.0)
 
     # ---- 实时状态 ----
@@ -255,6 +274,7 @@ class GuiApi:
             "static": static,
             "monitor": monitor,
             "test": test,
+            "virtual": bool(self.use_virtual),
             "ready": r is not None,
         }
 
@@ -274,12 +294,51 @@ class GuiApi:
             "result": t.get("result"),
         }
 
+    # ---- 跳过电池检测（虚拟电池） ----
+    def set_virtual_battery(self, enabled: bool) -> Dict[str, Any]:
+        """开启/关闭“跳过电池检测”。
+
+        开启后用 VirtualBattery 代替真实数据源：没有电池的机器也能跑通测试
+        并生成报告（数据为模拟值，60× 加速）。测试进行中不允许切换。
+        """
+        enabled = bool(enabled)
+        with self.lock:
+            if self.test["status"] == "running":
+                return {"ok": False, "error": "测试进行中，无法切换虚拟电池模式。"}
+            if enabled == self.use_virtual:
+                return {"ok": True, "virtual": self.use_virtual}
+            self.use_virtual = enabled
+            vb = VirtualBattery() if enabled else None
+            if vb is not None:
+                vb.held = True              # 空闲态：先暂停放电
+            self.provider = vb if enabled else self._real_provider
+            self.latest = None
+            self.static = {}
+            self.monitor["points"] = []
+            self.monitor["t0"] = None
+            prov = self.provider
+        try:
+            r = prov.read()
+            with self.lock:
+                if self.provider is prov:
+                    self.latest = r
+            if enabled:
+                with self.lock:
+                    if self.provider is prov:
+                        self.static = prov.static_info()
+            else:
+                threading.Thread(target=self._refresh_static, args=(prov,), daemon=True).start()
+        except Exception as exc:
+            return {"ok": False, "error": f"切换数据源失败：{exc}"}
+        return {"ok": True, "virtual": self.use_virtual}
+
     # ---- 实时监控 ----
     def monitor_start(self) -> Dict[str, Any]:
         with self.lock:
             self.monitor["running"] = True
             if self.monitor["t0"] is None or not self.monitor["points"]:
-                self.monitor["t0"] = time.time()
+                self.monitor["t0"] = None
+                self.monitor["points"] = []
         return {"ok": True}
 
     def monitor_stop(self) -> Dict[str, Any]:
@@ -290,7 +349,7 @@ class GuiApi:
     def monitor_clear(self) -> Dict[str, Any]:
         with self.lock:
             self.monitor["points"] = []
-            self.monitor["t0"] = time.time()
+            self.monitor["t0"] = None
         return {"ok": True}
 
     # ---- 续航测试 ----
@@ -326,7 +385,7 @@ class GuiApi:
         except Exception as exc:
             return {"ok": False, "error": f"读取电池失败：{exc}"}
         if not r.present:
-            return {"ok": False, "error": "未检测到电池，无法进行续航测试。"}
+            return {"ok": False, "error": "未检测到电池，无法进行续航测试。可勾选「跳过电池检测（虚拟电池）」后再试。"}
         if r.ac_online is True:
             return {"ok": False, "error": "检测到已接通电源。请先拔掉电源适配器，再用电池供电开始测试。"}
         pct = r.percent
@@ -336,6 +395,8 @@ class GuiApi:
         cfg = self._normalize_config(config)
         evt = threading.Event()
         with self.lock:
+            if isinstance(self.provider, VirtualBattery):
+                self.provider.held = False   # 虚拟电池：测试期间开始放电
             self.test.update({
                 "status": "running", "config": cfg, "elapsed": 0.0,
                 "percent": r.percent, "power_w": r.power_w,
@@ -355,7 +416,7 @@ class GuiApi:
         return {"ok": True}
 
     def test_reset(self) -> Dict[str, Any]:
-        """「再测一次」：把上一次的完成状态清回空闲。"""
+        """「再测一次」：把上一次的完成状态清回空闲；虚拟电池同时重新充满。"""
         with self.lock:
             if self.test["status"] == "running":
                 return {"ok": False, "error": "测试进行中，无法重置"}
@@ -364,6 +425,21 @@ class GuiApi:
                 "power_w": None, "start_percent": None, "log": [], "result": None,
                 "samples": 0, "stop_evt": None,
             })
+            refill = self.use_virtual
+        if refill:
+            prov = VirtualBattery()
+            prov.held = True            # 复位后空闲态：充满并暂停放电
+            try:
+                r = prov.read()
+                static = prov.static_info()
+            except Exception:
+                r, static = None, {}
+            with self.lock:
+                self.provider = prov
+                self.latest = r
+                self.static = static
+                self.monitor["points"] = []
+                self.monitor["t0"] = None
         return {"ok": True}
 
     def _log(self, msg: str) -> None:
@@ -382,10 +458,13 @@ class GuiApi:
             k += 1
         return rid
 
-    def _build_meta(self, cfg: Dict[str, Any], started: float) -> Dict[str, Any]:
+    def _build_meta(self, cfg: Dict[str, Any], started: float, virtual: bool = False) -> Dict[str, Any]:
         st = self.static or {}
-        return {
-            "name": cfg["name"] or f"{cfg['profile_label']}负载续航测试",
+        default_name = f"{cfg['profile_label']}负载续航测试"
+        if virtual:
+            default_name += "（虚拟电池）"
+        meta = {
+            "name": cfg["name"] or default_name,
             "profile": cfg["profile"],
             "profile_label": cfg["profile_label"],
             "note": cfg["note"],
@@ -403,21 +482,32 @@ class GuiApi:
             "design_wh": st.get("design_wh"),
             "full_charge_wh": st.get("full_charge_wh"),
             "static": st,
-            "source": "gui",
+            "source": "gui-virtual" if virtual else "gui",
+            "simulated": bool(virtual),
         }
+        if virtual:
+            meta["virtual_speed"] = getattr(self.provider, "SPEED", None)
+        return meta
 
     def _run_test(self, cfg: Dict[str, Any], evt: threading.Event) -> None:
         started = time.time()
         run_id: Optional[str] = None
         rec: Optional[Recorder] = None
+        prov = self.provider
+        virtual = getattr(prov, "source", "") == "virtual"
         load = LoadGenerator(cfg["profile"])
         status, reason = "completed", ""
         try:
             run_id = self._new_run_id(cfg["profile"])
             run_dir = RUNS_DIR / run_id
-            rec = Recorder(run_dir, self.provider, cfg["interval"]).open()
-            meta = self._build_meta(cfg, started)
+            rec = Recorder(run_dir, prov, cfg["interval"]).open()
+            meta = self._build_meta(cfg, started, virtual)
             write_meta(run_dir, meta)
+            if virtual:
+                self._log(
+                    f"已跳过电池检测：使用虚拟电池（模拟数据，{getattr(prov, 'SPEED', 60):g}× 加速），"
+                    "结果不代表真实电池"
+                )
             self._log(
                 f"开始测试：{cfg['profile_label']}负载，采样间隔 {cfg['interval']:g} 秒，"
                 f"电量 ≤ {cfg['stop_at']:g}% 停止"
@@ -428,9 +518,12 @@ class GuiApi:
                 try:
                     next_t = time.time() + cfg["interval"]
                     last_log_pct: Optional[float] = None
+                    t0_read: Optional[float] = None
                     while not evt.is_set():
                         r = rec.sample()
-                        elapsed = time.time() - started
+                        if t0_read is None:
+                            t0_read = r.ts
+                        elapsed = r.ts - t0_read
                         pct = r.percent
                         with self.lock:
                             self.test["elapsed"] = elapsed
@@ -487,15 +580,20 @@ class GuiApi:
                     "report": str(report_path),
                     "stop_status": status,
                     "stop_reason": reason,
+                    "simulated": bool(virtual),
                     "summary": _slim_summary(summary),
                 }
                 self.test["status"] = "done"
-                self.test["elapsed"] = time.time() - started
+                self.test["elapsed"] = (readings[-1].ts - readings[0].ts) if readings else (time.time() - started)
+                if isinstance(prov, VirtualBattery):
+                    prov.held = True         # 测试结束：虚拟电池暂停放电
             self._log("测试完成，报告已生成")
         except Exception as exc:  # pragma: no cover - 兜底
             self._log(f"测试失败：{exc}")
             with self.lock:
                 self.test["status"] = "done"
+                if isinstance(prov, VirtualBattery):
+                    prov.held = True
                 self.test["result"] = {
                     "run_id": run_id, "report": None, "stop_status": "error",
                     "stop_reason": str(exc), "summary": {"ok": False, "notes": [str(exc)]},
@@ -566,6 +664,7 @@ class GuiApi:
                     "ok": bool(slim.get("ok")),
                     "has_report": (d / "report.html").exists(),
                     "demo": bool(m.get("demo")),
+                    "simulated": bool(m.get("simulated")),
                 })
         except OSError:
             pass
@@ -596,6 +695,7 @@ class GuiApi:
                 "host": meta.get("host") or {},
                 "stop_reason": meta.get("stop_reason") or summary.get("stop_reason") or "",
                 "demo": bool(meta.get("demo")),
+                "simulated": bool(meta.get("simulated")),
             },
             "summary": _slim_summary(summary),
             "has_report": (rd / "report.html").exists(),
@@ -642,4 +742,5 @@ class GuiApi:
             "title": APP_TITLE,
             "runs_dir": str(RUNS_DIR),
             "provider": type(self.provider).__name__,
+            "virtual": bool(self.use_virtual),
         }

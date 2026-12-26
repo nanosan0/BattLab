@@ -19,9 +19,9 @@ from PyQt6.QtGui import (
     QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -116,6 +116,12 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
 
 QDialog, QMessageBox { background: #121d33; }
 QMessageBox QLabel { color: #dbe6ff; }
+
+QCheckBox { color: #dbe6ff; font-size: 12px; spacing: 7px; }
+QCheckBox::indicator { width: 14px; height: 14px; border-radius: 3px;
+                       border: 1px solid #2b3f66; background: #0d1830; }
+QCheckBox::indicator:hover { border-color: #3b82f6; }
+QCheckBox::indicator:checked { background: #3b82f6; border-color: #60a5fa; }
 """
 
 
@@ -484,7 +490,7 @@ class ReportsDialog(QDialog):
             reports = []
         for r in reports:
             est = _hm(r.get("estimate_min")) if r.get("ok") else "无法分析"
-            tag = "  [演示]" if r.get("demo") else ""
+            tag = "  [演示]" if r.get("demo") else ("  [模拟]" if r.get("simulated") else "")
             item = QListWidgetItem(f"{r.get('name') or r.get('run_id')}{tag}    ·    {_ymd(r.get('started_at'))}    ·    {est}")
             item.setData(Qt.ItemDataRole.UserRole, r.get("run_id"))
             self.list.addItem(item)
@@ -512,6 +518,9 @@ class ReportsDialog(QDialog):
         sm = d.get("summary") or {}
         meta = d.get("meta") or {}
         lines = [d.get("name") or "", ""]
+        if meta.get("simulated"):
+            lines.append("数据来源      ★ 虚拟电池（模拟数据，不代表真实电池）")
+            lines.append("")
         lines.append(f"开始时间      {_ymd(meta.get('started_at'))}")
         lines.append(f"负载档位      {meta.get('profile_label') or '--'}")
         if sm.get("ok"):
@@ -593,6 +602,12 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self._build_log_card(), 38)
         outer.addLayout(bottom, 1)
 
+        if self.api.use_virtual:
+            self.chk_virtual.blockSignals(True)
+            self.chk_virtual.setChecked(True)
+            self.chk_virtual.blockSignals(False)
+            self._sync_virtual_label()
+
         self.timer = QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self._tick)
@@ -645,6 +660,18 @@ class MainWindow(QMainWindow):
         self.lbl_desc = _lbl(PROFILE_DESC["office"], "hint")
         self.lbl_desc.setWordWrap(True)
         v.addWidget(self.lbl_desc)
+
+        self.chk_virtual = QCheckBox("跳过电池检测（无电池时用虚拟电池）")
+        self.chk_virtual.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_virtual.setToolTip(
+            "本机没有电池时，跳过电池检测：用模拟电池跑通完整测试流程。\n"
+            "数据为模拟值（60× 加速），仅用于体验流程 / 演示，不代表真实电池。"
+        )
+        self.chk_virtual.toggled.connect(self._on_virtual_toggled)
+        v.addWidget(self.chk_virtual)
+        self.lbl_virtual = _lbl("未开启：使用真实电池数据（无电池时无法开始测试）", "hint")
+        self.lbl_virtual.setWordWrap(True)
+        v.addWidget(self.lbl_virtual)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
@@ -826,6 +853,27 @@ class MainWindow(QMainWindow):
         key = self.cb_profile.currentData()
         self.lbl_desc.setText(PROFILE_DESC.get(key, ""))
 
+    def _on_virtual_toggled(self, on: bool) -> None:
+        r = self.api.set_virtual_battery(on)
+        if not (r or {}).get("ok"):
+            self.chk_virtual.blockSignals(True)
+            self.chk_virtual.setChecked(not on)
+            self.chk_virtual.blockSignals(False)
+            QMessageBox.warning(self, "无法切换虚拟电池", (r or {}).get("error") or "未知错误")
+            return
+        self._sync_virtual_label()
+        self._tick()
+
+    def _sync_virtual_label(self) -> None:
+        if self.chk_virtual.isChecked():
+            self.lbl_virtual.setText(
+                "已跳过电池检测：使用虚拟电池（模拟数据 · 60× 加速），复位可重新充满"
+            )
+            self.lbl_virtual.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
+        else:
+            self.lbl_virtual.setText("未开启：使用真实电池数据（无电池时无法开始测试）")
+            self.lbl_virtual.setStyleSheet("")
+
     def _set_metric(self, metric: str) -> None:
         self._metric = metric
         self.btn_tab_pct.setChecked(metric == "percent")
@@ -893,12 +941,15 @@ class MainWindow(QMainWindow):
         b = s.get("battery") or {}
         t = s.get("test") or {}
         st = t.get("status") or "idle"
+        virtual = bool(s.get("virtual"))
 
         # 顶部状态
-        if not b.get("present"):
+        if st == "running":
+            txt, col = ("● 测试中 · 虚拟电池" if virtual else "● 测试中"), C_GREEN
+        elif not b.get("present"):
             txt, col = "● 未检测到电池", C_ORANGE
-        elif st == "running":
-            txt, col = "● 测试中", C_GREEN
+        elif virtual:
+            txt, col = "● 虚拟电池（模拟）", C_CYAN
         elif b.get("status") == "charging":
             txt, col = "● 充电中", C_ORANGE
         elif b.get("status") == "discharging":
@@ -1041,6 +1092,8 @@ def main(api: Optional[GuiApi] = None) -> int:
     app.setStyleSheet(_QSS)
 
     api = api or GuiApi()
+    if os.environ.get("BATTLAB_VIRTUAL") == "1" and not api.use_virtual:
+        api.set_virtual_battery(True)     # 开发 / 自检：强制虚拟电池模式
     api.start_poller()
     win = MainWindow(api)
     win.show()

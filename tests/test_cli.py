@@ -1,6 +1,7 @@
 """CLI 集成测试：用假数据源把 test → 采样 → 分析 → 报告 整条链路跑通。"""
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -114,6 +115,40 @@ class TestTestFlow(unittest.TestCase):
                 code, out = _run(["test", "--profile", "idle", "--out", tmp])
         self.assertEqual(code, 2)
         self.assertIn("未检测到电池", out)
+        self.assertIn("--virtual-battery", out)
+
+    def test_virtual_battery_test_without_real_battery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
+                code, out = _run(["test", "--profile", "office", "--virtual-battery",
+                                  "--virtual-speed", "800", "-i", "0.1",
+                                  "--stop-at", "80", "--out", tmp,
+                                  "--name", "虚拟电池集成测试"])
+            self.assertEqual(code, 0, out)
+            self.assertIn("虚拟电池", out)
+            self.assertIn("预计续航", out)
+            dirs = [p for p in Path(tmp).iterdir() if p.is_dir()]
+            self.assertEqual(len(dirs), 1)
+            rd = dirs[0]
+            meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["simulated"])
+            self.assertEqual(meta["virtual_speed"], 800.0)
+            html = (rd / "report.html").read_text(encoding="utf-8")
+            self.assertIn("虚拟电池（模拟数据）", html)
+            self.assertIn("虚拟电池集成测试", html)
+            summary = json.loads((rd / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["ok"], summary)
+
+    def test_virtual_battery_monitor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "vmon.csv"
+            with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
+                code, out = _run(["monitor", "--virtual-battery", "-i", "0.01",
+                                  "-d", "0.03", "--csv", str(csv_path)])
+            self.assertEqual(code, 0, out)
+            rows = csv_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertGreater(len(rows), 2)
+            self.assertIn("virtual", rows[1])
 
     def test_min_start_check(self):
         fake = FakeProvider(start=50.0)
