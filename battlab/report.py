@@ -298,7 +298,9 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
         f'<span>生成时间 <b>{esc(generated)}</b></span>'
         f'<span>负载档位 <b>{esc(str(meta.get("profile_label") or meta.get("profile") or "—"))}</b></span>'
         f'<span>采样间隔 <b>{esc(str(meta.get("interval", "—")))} 秒</b></span>'
-        f'<span>工具版本 <b>BattLab {esc(str(meta.get("version", "1.0.0")))}</b></span>'
+        + (f'<span>图形负载 <b>{esc(str(meta.get("gfx_desc")))}</b></span>'
+           if meta.get("gfx_desc") and meta.get("gfx", "off") != "off" else '')
+        + f'<span>工具版本 <b>BattLab {esc(str(meta.get("version", "1.0.0")))}</b></span>'
         + ('<span>数据来源 <b>虚拟电池（模拟数据）</b></span>' if simulated else '')
         + '</div></header>'
     )

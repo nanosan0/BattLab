@@ -122,7 +122,7 @@ class TestTestFlow(unittest.TestCase):
             with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
                 code, out = _run(["test", "--profile", "office", "--virtual-battery",
                                   "--virtual-speed", "800", "-i", "0.1",
-                                  "--stop-at", "80", "--out", tmp,
+                                  "--stop-at", "80", "--out", tmp, "--gfx", "off",
                                   "--name", "虚拟电池集成测试"])
             self.assertEqual(code, 0, out)
             self.assertIn("虚拟电池", out)
@@ -133,6 +133,8 @@ class TestTestFlow(unittest.TestCase):
             meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
             self.assertTrue(meta["simulated"])
             self.assertEqual(meta["virtual_speed"], 800.0)
+            self.assertEqual(meta["gfx"], "off")
+            self.assertIn("图形负载", out)
             html = (rd / "report.html").read_text(encoding="utf-8")
             self.assertIn("虚拟电池（模拟数据）", html)
             self.assertIn("虚拟电池集成测试", html)

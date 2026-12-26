@@ -147,7 +147,13 @@ class TestTestFlow(unittest.TestCase):
                 self.assertTrue(detail["summary"]["ok"])
                 self.assertEqual(detail["meta"]["note"], "单元测试")
 
-                # 再测一次：重置回空闲
+                # idle 场景默认关闭图形负载：日志与 meta 都有记录
+                self.assertTrue(any("图形负载：关闭" in ln for ln in api.test["log"]))
+                meta_file = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta_file["gfx"], "off")
+                self.assertIn("关闭", meta_file["gfx_desc"])
+
+                # 再测一次：重置回空闲（日志一并清空）
                 self.assertEqual(api.test_reset()["ok"], True)
                 self.assertEqual(api.test["status"], "idle")
                 self.assertIsNone(api.test["result"])
@@ -264,6 +270,19 @@ class TestVirtualBatteryMode(unittest.TestCase):
                 self.assertEqual(api.test_reset()["ok"], True)
                 self.assertEqual(api.test["status"], "idle")
                 self.assertAlmostEqual(api.live()["battery"]["percent"], 100.0, places=0)
+
+
+class TestGfxConfig(unittest.TestCase):
+    def test_normalize_gfx(self):
+        api = make_api(NoBatteryProvider())
+        norm = api._normalize_config
+        self.assertEqual(norm({"profile": "office"})["gfx"], "auto")
+        self.assertEqual(norm({"profile": "office"})["gfx_level"], "medium")
+        self.assertEqual(norm({"profile": "office", "gfx": "heavy"})["gfx_level"], "heavy")
+        self.assertEqual(norm({"profile": "heavy", "gfx": "off"})["gfx_level"], "off")
+        self.assertEqual(norm({"profile": "light", "gfx": "auto"})["gfx_level"], "light")
+        self.assertEqual(norm({"profile": "idle", "gfx": "bogus"})["gfx"], "auto")
+        self.assertIn("中度", norm({"profile": "office"})["gfx_desc"])
 
 
 class TestMonitor(unittest.TestCase):

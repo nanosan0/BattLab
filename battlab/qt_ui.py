@@ -25,6 +25,8 @@ from PyQt6.QtWidgets import (
 )
 
 from . import __version__
+from .gfx import PROFILE_GFX, gfx_desc, resolve_level
+from .gpu import GpuUsage
 from .gui import GuiApi, _res_path
 
 # --------------------------------------------------------------------------
@@ -571,6 +573,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.api = api
         self.meter = SysMeter()
+        self.gpu = GpuUsage()
         self._log_index = 0
         self._metric = "percent"
         self._last_status = "idle"
@@ -607,6 +610,7 @@ class MainWindow(QMainWindow):
             self.chk_virtual.setChecked(True)
             self.chk_virtual.blockSignals(False)
             self._sync_virtual_label()
+        self._sync_gfx_hint()
 
         self.timer = QTimer(self)
         self.timer.setInterval(500)
@@ -674,10 +678,11 @@ class MainWindow(QMainWindow):
         v.addWidget(self.lbl_virtual)
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
+        grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
         grid.addWidget(_lbl("停止电量阈值", "field"), 0, 0)
         grid.addWidget(_lbl("采样间隔", "field"), 0, 1)
+        grid.addWidget(_lbl("图形负载", "field"), 0, 2)
         self.cb_stop = QComboBox()
         for val in (5, 10, 20, 30):
             self.cb_stop.addItem(f"{val}%", val)
@@ -685,9 +690,26 @@ class MainWindow(QMainWindow):
         for val in (2, 5, 10):
             self.cb_interval.addItem(f"{val} 秒", val)
         self.cb_interval.setCurrentIndex(1)
+        self.cb_gfx = QComboBox()
+        self.cb_gfx.addItem("自动", "auto")
+        self.cb_gfx.addItem("关闭", "off")
+        self.cb_gfx.addItem("轻度", "light")
+        self.cb_gfx.addItem("中度", "medium")
+        self.cb_gfx.addItem("重度", "heavy")
+        self.cb_gfx.setToolTip(
+            "图形 / GPU 负载（OpenGL 离屏渲染，模拟日常图形场景）：\n"
+            "  自动：随测试场景（空闲→关闭、轻度→轻度、办公→中度、重度→重度）\n"
+            "  关闭：只施加 CPU 负载\n"
+            "  轻度：文档 / 网页浏览  · 中度：办公 / 视频播放  · 重度：3D 渲染 / 游戏"
+        )
+        self.cb_gfx.currentIndexChanged.connect(self._on_gfx_changed)
         grid.addWidget(self.cb_stop, 1, 0)
         grid.addWidget(self.cb_interval, 1, 1)
+        grid.addWidget(self.cb_gfx, 1, 2)
         v.addLayout(grid)
+        self.lbl_gfx = _lbl("", "hint")
+        self.lbl_gfx.setWordWrap(True)
+        v.addWidget(self.lbl_gfx)
 
         v.addWidget(_lbl("测试名称（可选）", "field"))
         self.ed_name = QLineEdit()
@@ -770,10 +792,11 @@ class MainWindow(QMainWindow):
         v.addLayout(grid)
 
         grid2 = QGridLayout()
-        grid2.setSpacing(8)
+        grid2.setSpacing(6)
         self.v_avg = self._cell(grid2, 0, 0, "平均功率", "--", C_GREEN)
         self.v_samples = self._cell(grid2, 0, 1, "采样点", "0", C_BLUE)
-        self.v_state = self._cell(grid2, 0, 2, "测试状态", "空闲", C_MUTED)
+        self.v_gpu = self._cell(grid2, 0, 2, "GPU 使用率", "--", C_CYAN)
+        self.v_state = self._cell(grid2, 0, 3, "测试状态", "空闲", C_MUTED)
         v.addLayout(grid2)
         v.addStretch(1)
         return card
@@ -852,6 +875,23 @@ class MainWindow(QMainWindow):
     def _on_profile_changed(self, _idx: int) -> None:
         key = self.cb_profile.currentData()
         self.lbl_desc.setText(PROFILE_DESC.get(key, ""))
+        self._sync_gfx_hint()
+
+    def _on_gfx_changed(self, _idx: int) -> None:
+        self._sync_gfx_hint()
+
+    def _sync_gfx_hint(self) -> None:
+        """根据场景 + 图形负载下拉更新提示文字。"""
+        key = self.cb_profile.currentData() or "office"
+        choice = self.cb_gfx.currentData() or "auto"
+        level = resolve_level(choice, key)
+        if level == "off":
+            self.lbl_gfx.setText("图形负载：关闭（只施加 CPU 负载）")
+            self.lbl_gfx.setStyleSheet("")
+        else:
+            prefix = "自动 → " if choice == "auto" else ""
+            self.lbl_gfx.setText(f"图形负载：{prefix}{gfx_desc(level)}")
+            self.lbl_gfx.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
 
     def _on_virtual_toggled(self, on: bool) -> None:
         r = self.api.set_virtual_battery(on)
@@ -884,6 +924,7 @@ class MainWindow(QMainWindow):
     def _on_start(self) -> None:
         cfg = {
             "profile": self.cb_profile.currentData() or "office",
+            "gfx": self.cb_gfx.currentData() or "auto",
             "stop_at": float(self.cb_stop.currentData() or 5),
             "interval": float(self.cb_interval.currentData() or 5),
             "max_hours": 12.0,
@@ -982,6 +1023,8 @@ class MainWindow(QMainWindow):
         pws = [p[2] for p in pts if len(p) > 2 and p[2] is not None and p[2] > 0]
         self.v_avg.setText(f"{sum(pws) / len(pws):.1f} W" if pws else "--")
         self.v_samples.setText(str(t.get("samples") or 0))
+        gv = self.gpu.read()
+        self.v_gpu.setText(f"{gv:.0f}%" if gv is not None else "--")
         self.v_state.setText({"idle": "空闲", "running": "测试中", "done": "已完成"}.get(st, st))
 
         # 进度
@@ -1059,6 +1102,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.timer.stop()
+        try:
+            self.gpu.close()
+        except Exception:
+            pass
         ev.accept()
 
 

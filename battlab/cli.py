@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from . import __version__
 from .analyzer import analyze
 from .demo import make_demo_readings
+from .gfx import gfx_desc
 from .monitor import (
     KeepAwake, Recorder, host_summary, load_meta, save_summary,
     set_brightness, write_meta,
@@ -287,6 +288,7 @@ def cmd_test(args: argparse.Namespace) -> int:
 
     profile = args.profile
     label = PROFILES[profile]["label"] if profile in PROFILES else "自定义"
+    load = LoadGenerator(profile, args.threads, args.duty, gfx=getattr(args, "gfx", None))
     run_dir = Path(args.out) / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{profile}"
     k = 1
     while run_dir.exists():
@@ -316,6 +318,8 @@ def cmd_test(args: argparse.Namespace) -> int:
         "design_wh": st.get("design_wh"),
         "full_charge_wh": st.get("full_charge_wh"),
         "static": st,
+        "gfx": load.gfx_level,
+        "gfx_desc": gfx_desc(load.gfx_level),
         "source": "cli-virtual" if virtual else "cli",
         "simulated": bool(virtual),
     }
@@ -327,6 +331,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     if virtual:
         print(f"  虚拟电池   已跳过电池检测 · 模拟数据 · {provider.SPEED:g}× 加速（不代表真实电池）")
     print(f"  负载档位   {label} — {PROFILES.get(profile, {}).get('desc', '自定义负载')}")
+    print(f"  图形负载   {load.gfx_desc}")
     print(f"  采样间隔   {args.interval} 秒")
     print(f"  停止条件   电量 ≤ {args.stop_at}%  或  {args.max_hours} 小时")
     print(f"  初始电量   {first.percent:.1f}%   初始功率 {num(first.power_w, 1, 'W')}")
@@ -348,12 +353,18 @@ def cmd_test(args: argparse.Namespace) -> int:
     stop_reason = ""
     tty = sys.stdout.isatty()
     eta = _EtaEstimator()
-    load = LoadGenerator(profile, args.threads, args.duty)
     idx = 0
 
     try:
         with KeepAwake():
             load.start()
+            meta["gfx_active"] = bool(load.gfx_active)
+            if load.gfx is not None and load.gfx.renderer:
+                meta["gfx_renderer"] = load.gfx.renderer
+            write_meta(run_dir, meta)
+            if load.gfx_level != "off" and not load.gfx_active:
+                err = getattr(load.gfx, "error", None) if load.gfx is not None else None
+                print(f"  图形负载不可用（{err or '未知原因'}），已跳过")
             try:
                 t0_ts: Optional[float] = None
                 while True:
@@ -577,6 +588,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="跳过电池检测：用虚拟电池（模拟数据）跑通完整测试流程")
     p.add_argument("--virtual-speed", type=float, default=None, metavar="N",
                    help="虚拟电池时间加速倍率（默认 60，配合 --virtual-battery）")
+    p.add_argument("--gfx", choices=["off", "light", "medium", "heavy"], default=None,
+                   help="图形 / GPU 负载档位（默认随场景：idle→关闭、light→轻度、office→中度、heavy→重度）")
     p.add_argument("--open", action="store_true", help="结束后自动打开报告")
     p.set_defaults(func=cmd_test)
 

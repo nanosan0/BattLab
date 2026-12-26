@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 from . import __version__
 from .analyzer import analyze
 from .demo import make_demo_readings
+from .gfx import GFX_LEVELS, gfx_desc, resolve_level
 from .monitor import KeepAwake, Recorder, host_summary, save_summary, write_meta
 from .providers import VirtualBattery, create_provider
 from .readings import read_csv, write_csv
@@ -290,6 +291,9 @@ class GuiApi:
             "samples": int(t.get("samples") or 0),
             "stop_at": cfg.get("stop_at"),
             "profile": cfg.get("profile"),
+            "gfx": cfg.get("gfx"),
+            "gfx_level": cfg.get("gfx_level"),
+            "gfx_desc": cfg.get("gfx_desc"),
             "log": list(t["log"][-30:]),
             "result": t.get("result"),
         }
@@ -365,9 +369,16 @@ class GuiApi:
         profile = str(config.get("profile") or "office")
         if profile not in PROFILES:
             profile = "office"
+        gfx = str(config.get("gfx") or "auto")
+        if gfx not in ("auto", *GFX_LEVELS.keys()):
+            gfx = "auto"
+        gfx_level = resolve_level(gfx, profile)
         return {
             "profile": profile,
             "profile_label": PROFILES[profile]["label"],
+            "gfx": gfx,                       # auto / off / light / medium / heavy
+            "gfx_level": gfx_level,           # 解析后的实际档位
+            "gfx_desc": gfx_desc(gfx_level),
             "interval": clamp(config.get("interval"), 1, 60, 5),
             "stop_at": clamp(config.get("stop_at"), 1, 95, 5),
             "max_hours": clamp(config.get("max_hours"), 0.05, 48, 12),
@@ -487,7 +498,13 @@ class GuiApi:
         }
         if virtual:
             meta["virtual_speed"] = getattr(self.provider, "SPEED", None)
+        meta.update(self._gfx_meta(cfg))
         return meta
+
+    @staticmethod
+    def _gfx_meta(cfg: Dict[str, Any]) -> Dict[str, Any]:
+        level = cfg.get("gfx_level") or "off"
+        return {"gfx": level, "gfx_desc": gfx_desc(level)}
 
     def _run_test(self, cfg: Dict[str, Any], evt: threading.Event) -> None:
         started = time.time()
@@ -495,7 +512,7 @@ class GuiApi:
         rec: Optional[Recorder] = None
         prov = self.provider
         virtual = getattr(prov, "source", "") == "virtual"
-        load = LoadGenerator(cfg["profile"])
+        load = LoadGenerator(cfg["profile"], gfx=cfg.get("gfx_level"))
         status, reason = "completed", ""
         try:
             run_id = self._new_run_id(cfg["profile"])
@@ -515,6 +532,17 @@ class GuiApi:
 
             with KeepAwake():
                 load.start()
+                meta["gfx_active"] = bool(load.gfx_active)
+                if load.gfx is not None and load.gfx.renderer:
+                    meta["gfx_renderer"] = load.gfx.renderer
+                write_meta(run_dir, meta)
+                if load.gfx_level == "off":
+                    self._log("图形负载：关闭（仅 CPU 负载）")
+                elif load.gfx_active:
+                    self._log(f"图形负载：{gfx_desc(load.gfx_level)}")
+                else:
+                    err = getattr(load.gfx, "error", None) if load.gfx is not None else None
+                    self._log(f"图形负载不可用（{err or '未知原因'}），已跳过")
                 try:
                     next_t = time.time() + cfg["interval"]
                     last_log_pct: Optional[float] = None

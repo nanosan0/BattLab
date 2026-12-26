@@ -1,12 +1,16 @@
-"""可重复的负载生成器。
+"""可重复的负载生成器（CPU + 图形 / GPU）。
 
 档位（profile）：
   idle   —— 不施加额外负载（测“待机/空载”续航）
-  light  —— 少量线程 + 低占空比（近似文档 / 网页浏览）
-  office —— 半核周期性突发负载（近似办公软件、视频会议）
-  heavy  —— 全核满载（近似渲染 / 编译 / 游戏，最费电）
+  light  —— 少量线程 + 低占空比（近似文档 / 网页浏览）        + 轻度图形负载
+  office —— 半核周期性突发负载（近似办公软件、视频会议）      + 中度图形负载
+  heavy  —— 全核满载（近似渲染 / 编译 / 游戏）               + 重度图形负载
 
-说明：负载只影响 CPU，功耗差异会直接反映在电池放电功率上。
+图形负载由 gfx.GraphicsLoad 提供（Windows 下 OpenGL 隐藏窗口渲染，模拟
+视频播放 / 窗口合成 / 3D 渲染等日常图形场景），可用 gfx 参数显式指定
+off / light / medium / heavy；传 None 则按档位取默认（PROFILE_GFX）。
+
+说明：负载只影响 CPU 与 GPU，功耗差异会直接反映在电池放电功率上。
       屏幕亮度、Wi-Fi、后台程序等请自行保持一致，否则结果不可比。
 """
 from __future__ import annotations
@@ -17,6 +21,8 @@ import threading
 import time
 from typing import Optional
 
+from .gfx import GFX_LEVELS, PROFILE_GFX, GraphicsLoad, gfx_desc, resolve_level
+
 PROFILES = {
     "idle": {"label": "空闲", "desc": "不施加额外负载，测空载续航"},
     "light": {"label": "轻度", "desc": "少量线程低占空比，近似文档 / 网页浏览"},
@@ -26,10 +32,10 @@ PROFILES = {
 
 
 class LoadGenerator:
-    """后台线程池负载。使用 with 语句或 start()/stop() 控制生命周期。"""
+    """后台线程池负载 + 图形负载。使用 with 语句或 start()/stop() 控制生命周期。"""
 
     def __init__(self, profile: str = "office", threads: Optional[int] = None,
-                 duty: Optional[float] = None) -> None:
+                 duty: Optional[float] = None, gfx: Optional[str] = None) -> None:
         if profile not in PROFILES and profile != "custom":
             raise ValueError(f"未知负载档位: {profile}")
         cpu = os.cpu_count() or 4
@@ -54,8 +60,29 @@ class LoadGenerator:
         self._stop = threading.Event()
         self._workers = []
 
+        # 图形负载：显式 gfx 优先，否则按档位取默认（idle/custom 默认关闭）
+        self.gfx_level: str = resolve_level(gfx, profile if profile in PROFILES else "custom")
+        self.gfx: Optional[GraphicsLoad] = (
+            GraphicsLoad(self.gfx_level) if self.gfx_level in GFX_LEVELS and self.gfx_level != "off" else None
+        )
+
+    @property
+    def gfx_desc(self) -> str:
+        return gfx_desc(self.gfx_level)
+
+    @property
+    def gfx_active(self) -> bool:
+        """图形负载是否真的在跑（可能因无 OpenGL 而降级跳过）。"""
+        g = self.gfx
+        return bool(g is not None and g._thread is not None and not g.error)
+
     # ---- 生命周期 ----
     def start(self) -> "LoadGenerator":
+        if self.gfx is not None and self.gfx._thread is None and not self.gfx.error:
+            try:
+                self.gfx.start()
+            except Exception:
+                pass
         if self.mode == "idle":
             return self
         self._stop.clear()
@@ -73,6 +100,11 @@ class LoadGenerator:
         for t in self._workers:
             t.join(timeout=2.0)
         self._workers.clear()
+        if self.gfx is not None:
+            try:
+                self.gfx.stop()
+            except Exception:
+                pass
 
     def __enter__(self) -> "LoadGenerator":
         return self.start()
