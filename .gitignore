@@ -1,0 +1,25 @@
+# 打包产物（在 Releases 发布）
+dist/
+build/
+
+# 运行数据与演示输出
+runs/
+*.log
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 构建 / 虚拟环境
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 工具杂项
+.workbuddy/
+*.miora
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

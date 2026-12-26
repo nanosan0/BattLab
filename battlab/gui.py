@@ -1,0 +1,645 @@
+"""BattLab 图形界面后端（Qt 界面直接调用）。
+
+GuiApi 供 battlab/qt_ui.py 在同进程内直接调用：
+  live() / test_start / test_stop / test_reset / list_reports / report_detail /
+  open_report / open_folder / make_demo / app_info
+
+线程模型：
+  * poller 线程：每 1 秒读取一次电池，更新 latest，并把读数追加到滚动曲线缓冲。
+  * test 线程：续航测试专用，自己用 Recorder 采样 + 负载，结束后分析并出报告。
+  共享数据用 self.lock 保护；Qt 界面用 QTimer 定时取 live() 快照刷新。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from . import __version__
+from .analyzer import analyze
+from .demo import make_demo_readings
+from .monitor import KeepAwake, Recorder, host_summary, save_summary, write_meta
+from .providers import create_provider
+from .readings import read_csv, write_csv
+from .report import render_report
+from .stress import PROFILES, LoadGenerator
+from .util import fmt_duration
+
+APP_TITLE = "BattLab · 笔记本电池健康与续航测试"
+
+
+# --------------------------------------------------------------------------
+# 路径
+# --------------------------------------------------------------------------
+def _base_dir() -> Path:
+    """exe 所在目录 / 项目根目录（报告与数据都写到这里）。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
+
+
+def _res_path(*parts: str) -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        cand = Path(sys._MEIPASS).joinpath(*parts)
+        if cand.exists():
+            return cand
+    return _base_dir().joinpath(*parts)
+
+
+# 运行目录（测试里可覆盖这个模块属性）
+RUNS_DIR = _base_dir() / "runs"
+
+_STATUS_TEXT = {
+    "charging": "充电中",
+    "discharging": "放电中（电池供电）",
+    "ac": "已接通电源",
+    "unknown": "状态未知",
+    "nobattery": "未检测到电池",
+}
+
+
+# --------------------------------------------------------------------------
+# 数据整形
+# --------------------------------------------------------------------------
+def _num(value, nd: int = 2) -> Optional[float]:
+    """转成可 JSON 序列化的 float / None。"""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if v != v:  # NaN
+        return None
+    return round(v, nd)
+
+
+def _status_key(r) -> str:
+    if r is None or not r.present:
+        return "nobattery"
+    if r.charging:
+        return "charging"
+    if r.discharging:
+        return "discharging"
+    if r.ac_online:
+        return "ac"
+    return "unknown"
+
+
+def _battery_dict(r, st: Dict[str, Any]) -> Dict[str, Any]:
+    if r is None or not r.present:
+        return {
+            "present": False, "percent": None, "status": "nobattery",
+            "status_text": _STATUS_TEXT["nobattery"], "ac_online": (r.ac_online if r else None),
+            "charging": None, "discharging": None, "power_w": None, "voltage_v": None,
+            "current_a": None, "remaining_wh": None, "temp_c": None,
+            "full_wh": None, "design_wh": None, "cycle_count": None,
+            "health_pct": None, "eta_min": None,
+        }
+
+    percent = _num(r.percent, 1)
+    power = _num(r.power_w, 2)
+    full = _num(r.full_charge_wh if r.full_charge_wh is not None else st.get("full_charge_wh"), 2)
+    design = _num(r.design_wh if r.design_wh is not None else st.get("design_wh"), 2)
+    health = None
+    if full and design and design > 0:
+        health = round(full / design * 100.0, 1)
+    eta = None
+    if r.remaining_wh and power and power > 0.05:
+        eta = round(r.remaining_wh / power * 60.0, 1)
+    cycles = r.cycle_count if r.cycle_count is not None else st.get("cycle_count")
+    key = _status_key(r)
+    return {
+        "present": True, "percent": percent, "status": key,
+        "status_text": _STATUS_TEXT.get(key, "未知"),
+        "ac_online": r.ac_online, "charging": r.charging, "discharging": r.discharging,
+        "power_w": power, "voltage_v": _num(r.voltage_v, 3), "current_a": _num(r.current_a, 3),
+        "remaining_wh": _num(r.remaining_wh, 2), "temp_c": _num(r.temp_c, 1),
+        "full_wh": full, "design_wh": design, "cycle_count": cycles,
+        "health_pct": health, "eta_min": eta,
+    }
+
+
+def _slim_summary(s: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """把 analyze() 的结果压缩成前端需要的字段。"""
+    if not s or not s.get("ok"):
+        return {"ok": False, "notes": list((s or {}).get("notes") or ["分析失败"])}
+    seg = s["segment"]
+    pw = s.get("power") or {}
+    est = s.get("estimates") or {}
+    bt = s.get("battery") or {}
+    reg = s.get("regression") or {}
+    return {
+        "ok": True,
+        "duration_s": _num(seg.get("duration_s"), 1),
+        "start_percent": _num(seg.get("start_percent"), 2),
+        "end_percent": _num(seg.get("end_percent"), 2),
+        "avg_w": _num(pw.get("avg_w"), 2),
+        "max_w": _num(pw.get("max_w"), 2),
+        "median_w": _num(pw.get("median_w"), 2),
+        "recommended_min": _num(est.get("recommended_min"), 1),
+        "method": est.get("recommended_method"),
+        "ext100": _num(est.get("extrapolated_100_0_min"), 1),
+        "ext95": _num(est.get("extrapolated_100_5_min"), 1),
+        "wh_based": _num(est.get("wh_based_min"), 1),
+        "health_pct": _num(bt.get("health_pct"), 1),
+        "full_wh": _num(bt.get("full_wh"), 2),
+        "design_wh": _num(bt.get("design_wh"), 2),
+        "cycles": bt.get("cycle_count"),
+        "r2": _num(reg.get("r2"), 3),
+        "notes": list(s.get("notes") or []),
+    }
+
+
+def _seg_start(s: Dict[str, Any]) -> Optional[float]:
+    seg = s.get("segment") or {}
+    return seg.get("start_ts")
+
+
+# --------------------------------------------------------------------------
+# GUI API（供 Qt 界面直接调用）
+# --------------------------------------------------------------------------
+class GuiApi:
+    def __init__(self) -> None:
+        self.provider = create_provider()
+        self.lock = threading.RLock()
+        self.window = None
+        self.static: Dict[str, Any] = {}
+        self.latest = None
+        self._poller: Optional[threading.Thread] = None
+        self.monitor: Dict[str, Any] = {"running": False, "t0": None, "points": []}
+        self.test: Dict[str, Any] = {
+            "status": "idle",          # idle | running | done
+            "config": None,
+            "elapsed": 0.0,
+            "percent": None,
+            "power_w": None,
+            "start_percent": None,
+            "log": [],
+            "result": None,
+            "samples": 0,
+            "stop_evt": None,
+            "thread": None,
+        }
+
+    # ---- 生命周期 ----
+    def attach(self, window) -> None:
+        self.window = window
+
+    def start_poller(self) -> None:
+        if self._poller is not None:
+            return
+        t = threading.Thread(target=self._poll_loop, name="battlab-poller", daemon=True)
+        t.start()
+        self._poller = t
+
+    def _poll_loop(self) -> None:
+        # 先读一次实时数据（快），让界面尽快有内容；静态信息（WMI 查询，较慢）随后再取
+        try:
+            r = self.provider.read()
+            with self.lock:
+                self.latest = r
+        except Exception:
+            pass
+        try:
+            info = self.provider.static_info()
+            with self.lock:
+                self.static = info or {}
+        except Exception:
+            pass
+        while True:
+            try:
+                r = self.provider.read()
+            except Exception:
+                r = None
+            if r is not None:
+                now = time.time()
+                with self.lock:
+                    self.latest = r
+                    # 滚动缓冲：最近约 7 分钟的读数，供界面实时曲线使用
+                    if self.monitor["t0"] is None:
+                        self.monitor["t0"] = now
+                    self.monitor["points"].append([
+                        round(now - self.monitor["t0"], 1),
+                        _num(r.percent, 1),
+                        _num(r.power_w, 2),
+                    ])
+                    if len(self.monitor["points"]) > 420:
+                        del self.monitor["points"][:-420]
+            time.sleep(1.0)
+
+    # ---- 实时状态 ----
+    def live(self) -> Dict[str, Any]:
+        with self.lock:
+            r = self.latest
+            st = self.static or {}
+            battery = _battery_dict(r, st)
+            monitor = {"running": bool(self.monitor["running"]), "points": list(self.monitor["points"])}
+            test = self._test_public()
+            static = {
+                "design_wh": _num(st.get("design_wh"), 2),
+                "full_charge_wh": _num(st.get("full_charge_wh"), 2),
+                "cycle_count": st.get("cycle_count"),
+                "manufacturer": st.get("manufacturer"),
+                "model": st.get("model"),
+                "chemistry_desc": st.get("chemistry_desc"),
+            }
+        return {
+            "version": __version__,
+            "battery": battery,
+            "static": static,
+            "monitor": monitor,
+            "test": test,
+            "ready": r is not None,
+        }
+
+    def _test_public(self) -> Dict[str, Any]:
+        t = self.test
+        cfg = t.get("config") or {}
+        return {
+            "status": t["status"],
+            "elapsed": _num(t["elapsed"], 1),
+            "percent": _num(t["percent"], 1),
+            "power_w": _num(t["power_w"], 2),
+            "start_percent": _num(t["start_percent"], 1),
+            "samples": int(t.get("samples") or 0),
+            "stop_at": cfg.get("stop_at"),
+            "profile": cfg.get("profile"),
+            "log": list(t["log"][-30:]),
+            "result": t.get("result"),
+        }
+
+    # ---- 实时监控 ----
+    def monitor_start(self) -> Dict[str, Any]:
+        with self.lock:
+            self.monitor["running"] = True
+            if self.monitor["t0"] is None or not self.monitor["points"]:
+                self.monitor["t0"] = time.time()
+        return {"ok": True}
+
+    def monitor_stop(self) -> Dict[str, Any]:
+        with self.lock:
+            self.monitor["running"] = False
+        return {"ok": True}
+
+    def monitor_clear(self) -> Dict[str, Any]:
+        with self.lock:
+            self.monitor["points"] = []
+            self.monitor["t0"] = time.time()
+        return {"ok": True}
+
+    # ---- 续航测试 ----
+    @staticmethod
+    def _normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
+        def clamp(v, lo, hi, default):
+            try:
+                x = float(v)
+            except (TypeError, ValueError):
+                return default
+            return max(lo, min(hi, x))
+
+        profile = str(config.get("profile") or "office")
+        if profile not in PROFILES:
+            profile = "office"
+        return {
+            "profile": profile,
+            "profile_label": PROFILES[profile]["label"],
+            "interval": clamp(config.get("interval"), 1, 60, 5),
+            "stop_at": clamp(config.get("stop_at"), 1, 95, 5),
+            "max_hours": clamp(config.get("max_hours"), 0.05, 48, 12),
+            "name": str(config.get("name") or "").strip()[:60],
+            "note": str(config.get("note") or "").strip()[:200],
+        }
+
+    def test_start(self, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        config = config or {}
+        with self.lock:
+            if self.test["status"] == "running":
+                return {"ok": False, "error": "已有测试正在进行，请先停止当前测试。"}
+        try:
+            r = self.provider.read()
+        except Exception as exc:
+            return {"ok": False, "error": f"读取电池失败：{exc}"}
+        if not r.present:
+            return {"ok": False, "error": "未检测到电池，无法进行续航测试。"}
+        if r.ac_online is True:
+            return {"ok": False, "error": "检测到已接通电源。请先拔掉电源适配器，再用电池供电开始测试。"}
+        pct = r.percent
+        if pct is not None and pct <= 3:
+            return {"ok": False, "error": f"当前电量仅 {pct:.0f}%，请先充电后再测试。"}
+
+        cfg = self._normalize_config(config)
+        evt = threading.Event()
+        with self.lock:
+            self.test.update({
+                "status": "running", "config": cfg, "elapsed": 0.0,
+                "percent": r.percent, "power_w": r.power_w,
+                "start_percent": r.percent, "log": [], "result": None,
+                "samples": 0, "stop_evt": evt,
+            })
+            th = threading.Thread(target=self._run_test, args=(cfg, evt), name="battlab-test", daemon=True)
+            self.test["thread"] = th
+        th.start()
+        return {"ok": True}
+
+    def test_stop(self) -> Dict[str, Any]:
+        with self.lock:
+            evt = self.test.get("stop_evt")
+        if evt is not None:
+            evt.set()
+        return {"ok": True}
+
+    def test_reset(self) -> Dict[str, Any]:
+        """「再测一次」：把上一次的完成状态清回空闲。"""
+        with self.lock:
+            if self.test["status"] == "running":
+                return {"ok": False, "error": "测试进行中，无法重置"}
+            self.test.update({
+                "status": "idle", "config": None, "elapsed": 0.0, "percent": None,
+                "power_w": None, "start_percent": None, "log": [], "result": None,
+                "samples": 0, "stop_evt": None,
+            })
+        return {"ok": True}
+
+    def _log(self, msg: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        with self.lock:
+            self.test["log"].append(f"{stamp}  {msg}")
+            if len(self.test["log"]) > 80:
+                del self.test["log"][:-80]
+
+    @staticmethod
+    def _new_run_id(profile: str) -> str:
+        base = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{profile}"
+        rid, k = base, 1
+        while (RUNS_DIR / rid).exists():
+            rid = f"{base}-{k}"
+            k += 1
+        return rid
+
+    def _build_meta(self, cfg: Dict[str, Any], started: float) -> Dict[str, Any]:
+        st = self.static or {}
+        return {
+            "name": cfg["name"] or f"{cfg['profile_label']}负载续航测试",
+            "profile": cfg["profile"],
+            "profile_label": cfg["profile_label"],
+            "note": cfg["note"],
+            "interval": cfg["interval"],
+            "started_at": started,
+            "started_text": datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S"),
+            "stop_at": cfg["stop_at"],
+            "max_hours": cfg["max_hours"],
+            "brightness": None,
+            "version": __version__,
+            "host": host_summary(),
+            "manufacturer": st.get("manufacturer"),
+            "model": st.get("model"),
+            "chemistry_desc": st.get("chemistry_desc"),
+            "design_wh": st.get("design_wh"),
+            "full_charge_wh": st.get("full_charge_wh"),
+            "static": st,
+            "source": "gui",
+        }
+
+    def _run_test(self, cfg: Dict[str, Any], evt: threading.Event) -> None:
+        started = time.time()
+        run_id: Optional[str] = None
+        rec: Optional[Recorder] = None
+        load = LoadGenerator(cfg["profile"])
+        status, reason = "completed", ""
+        try:
+            run_id = self._new_run_id(cfg["profile"])
+            run_dir = RUNS_DIR / run_id
+            rec = Recorder(run_dir, self.provider, cfg["interval"]).open()
+            meta = self._build_meta(cfg, started)
+            write_meta(run_dir, meta)
+            self._log(
+                f"开始测试：{cfg['profile_label']}负载，采样间隔 {cfg['interval']:g} 秒，"
+                f"电量 ≤ {cfg['stop_at']:g}% 停止"
+            )
+
+            with KeepAwake():
+                load.start()
+                try:
+                    next_t = time.time() + cfg["interval"]
+                    last_log_pct: Optional[float] = None
+                    while not evt.is_set():
+                        r = rec.sample()
+                        elapsed = time.time() - started
+                        pct = r.percent
+                        with self.lock:
+                            self.test["elapsed"] = elapsed
+                            self.test["percent"] = pct
+                            self.test["power_w"] = r.power_w
+                            self.test["samples"] += 1
+                            if self.test["start_percent"] is None and pct is not None:
+                                self.test["start_percent"] = pct
+
+                        if pct is not None and (last_log_pct is None or last_log_pct - pct >= 10.0):
+                            last_log_pct = pct
+                            self._log(
+                                f"电量 {pct:.0f}% · 已用 {fmt_duration(elapsed)} · "
+                                f"放电 {abs(r.power_w or 0):.1f} W"
+                            )
+
+                        if r.ac_online is True and elapsed > 3:
+                            status, reason = "aborted", "检测到电源接入，测试中断"
+                            break
+                        if pct is not None and pct <= cfg["stop_at"]:
+                            status, reason = "completed", f"电量已降至 {pct:.1f}%（≤ {cfg['stop_at']:g}%）"
+                            break
+                        if elapsed >= cfg["max_hours"] * 3600:
+                            status, reason = "timeout", f"达到最长测试时长 {cfg['max_hours']:g} 小时"
+                            break
+
+                        wait = next_t - time.time()
+                        next_t += cfg["interval"]
+                        if wait > 0 and evt.wait(wait):
+                            status, reason = "interrupted", "已手动停止"
+                            break
+                        if evt.is_set():
+                            status, reason = "interrupted", "已手动停止"
+                            break
+                finally:
+                    load.stop()
+
+            rec.close()
+            self._log(f"采样结束：{reason or status}")
+
+            readings = read_csv(rec.csv_path)
+            summary = analyze(readings, meta)
+            summary["status"] = status
+            summary["stop_reason"] = reason
+            meta.update(status=status, stop_reason=reason, ended_at=time.time())
+            write_meta(run_dir, meta)
+            save_summary(run_dir, summary)
+            report_path = run_dir / "report.html"
+            report_path.write_text(render_report(summary, meta, readings), encoding="utf-8")
+
+            with self.lock:
+                self.test["result"] = {
+                    "run_id": run_id,
+                    "report": str(report_path),
+                    "stop_status": status,
+                    "stop_reason": reason,
+                    "summary": _slim_summary(summary),
+                }
+                self.test["status"] = "done"
+                self.test["elapsed"] = time.time() - started
+            self._log("测试完成，报告已生成")
+        except Exception as exc:  # pragma: no cover - 兜底
+            self._log(f"测试失败：{exc}")
+            with self.lock:
+                self.test["status"] = "done"
+                self.test["result"] = {
+                    "run_id": run_id, "report": None, "stop_status": "error",
+                    "stop_reason": str(exc), "summary": {"ok": False, "notes": [str(exc)]},
+                }
+        finally:
+            try:
+                load.stop()
+            except Exception:
+                pass
+            if rec is not None:
+                try:
+                    rec.close()
+                except Exception:
+                    pass
+
+    # ---- 报告 ----
+    @staticmethod
+    def _safe_run_id(run_id: Any) -> Optional[str]:
+        rid = str(run_id or "")
+        if not rid or "/" in rid or "\\" in rid or ".." in rid:
+            return None
+        return rid
+
+    def _run_dir(self, run_id: Any) -> Optional[Path]:
+        rid = self._safe_run_id(run_id)
+        return (RUNS_DIR / rid) if rid else None
+
+    @staticmethod
+    def _open_path(path: Path) -> Dict[str, Any]:
+        try:
+            if os.name == "nt":
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            else:
+                import subprocess
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                subprocess.Popen([opener, str(path)])
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def list_reports(self) -> list:
+        items = []
+        try:
+            if not RUNS_DIR.exists():
+                return items
+            for d in RUNS_DIR.iterdir():
+                if not d.is_dir():
+                    continue
+                sp = d / "summary.json"
+                if not sp.exists():
+                    continue
+                try:
+                    s = json.loads(sp.read_text(encoding="utf-8"))
+                    m = json.loads((d / "meta.json").read_text(encoding="utf-8")) if (d / "meta.json").exists() else {}
+                except (OSError, ValueError):
+                    continue
+                slim = _slim_summary(s)
+                items.append({
+                    "run_id": d.name,
+                    "name": m.get("name") or d.name,
+                    "profile": m.get("profile") or "",
+                    "profile_label": m.get("profile_label") or m.get("profile") or "—",
+                    "started_at": m.get("started_at") or _seg_start(s),
+                    "duration_s": slim.get("duration_s"),
+                    "estimate_min": slim.get("recommended_min"),
+                    "avg_w": slim.get("avg_w"),
+                    "health_pct": slim.get("health_pct"),
+                    "ok": bool(slim.get("ok")),
+                    "has_report": (d / "report.html").exists(),
+                    "demo": bool(m.get("demo")),
+                })
+        except OSError:
+            pass
+        items.sort(key=lambda x: (x.get("started_at") or 0), reverse=True)
+        return items
+
+    def report_detail(self, run_id: str) -> Dict[str, Any]:
+        rd = self._run_dir(run_id)
+        if rd is None:
+            return {"ok": False, "error": "无效的报告 ID"}
+        sp = rd / "summary.json"
+        if not sp.exists():
+            return {"ok": False, "error": "找不到该报告的摘要数据"}
+        try:
+            summary = json.loads(sp.read_text(encoding="utf-8"))
+            meta = json.loads((rd / "meta.json").read_text(encoding="utf-8")) if (rd / "meta.json").exists() else {}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"读取报告失败：{exc}"}
+        return {
+            "ok": True,
+            "run_id": rd.name,
+            "name": meta.get("name") or rd.name,
+            "meta": {
+                "profile_label": meta.get("profile_label") or meta.get("profile"),
+                "interval": meta.get("interval"),
+                "started_at": meta.get("started_at"),
+                "note": meta.get("note") or "",
+                "host": meta.get("host") or {},
+                "stop_reason": meta.get("stop_reason") or summary.get("stop_reason") or "",
+                "demo": bool(meta.get("demo")),
+            },
+            "summary": _slim_summary(summary),
+            "has_report": (rd / "report.html").exists(),
+        }
+
+    def open_report(self, run_id: str) -> Dict[str, Any]:
+        rd = self._run_dir(run_id)
+        if rd is None:
+            return {"ok": False, "error": "无效的报告 ID"}
+        p = rd / "report.html"
+        if not p.exists():
+            return {"ok": False, "error": "报告文件不存在"}
+        return self._open_path(p)
+
+    def open_folder(self, run_id: str) -> Dict[str, Any]:
+        rd = self._run_dir(run_id)
+        if rd is None or not rd.exists():
+            return {"ok": False, "error": "目录不存在"}
+        return self._open_path(rd)
+
+    def make_demo(self) -> Dict[str, Any]:
+        try:
+            readings, meta = make_demo_readings()
+            run_dir = RUNS_DIR / "demo-latest"
+            write_csv(run_dir / "data.csv", readings, start_ts=readings[0].ts)
+            meta.update({
+                "version": __version__,
+                "started_at": readings[0].ts,
+                "started_text": datetime.fromtimestamp(readings[0].ts).strftime("%Y-%m-%d %H:%M:%S"),
+                "host": host_summary(),
+                "source": "demo",
+            })
+            write_meta(run_dir, meta)
+            summary = analyze(readings, meta)
+            save_summary(run_dir, summary)
+            (run_dir / "report.html").write_text(render_report(summary, meta, readings), encoding="utf-8")
+            return {"ok": True, "run_id": "demo-latest"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def app_info(self) -> Dict[str, Any]:
+        return {
+            "version": __version__,
+            "title": APP_TITLE,
+            "runs_dir": str(RUNS_DIR),
+            "provider": type(self.provider).__name__,
+        }

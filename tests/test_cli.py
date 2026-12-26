@@ -1,0 +1,174 @@
+"""CLI 集成测试：用假数据源把 test → 采样 → 分析 → 报告 整条链路跑通。"""
+import contextlib
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from battlab import cli
+from battlab.readings import Reading
+
+
+class FakeProvider:
+    """模拟一块电池：每次读取电量下降 2%。"""
+
+    def __init__(self, start=100.0, step=2.0, ac=False):
+        self.pct = start
+        self.step = step
+        self.ac = ac
+        self.full = 50.0
+        self.design = 60.0
+
+    def read(self):
+        r = Reading(
+            ts=0.0,
+            percent=self.pct,
+            ac_online=self.ac,
+            charging=False,
+            discharging=not self.ac,
+            power_w=12.0,
+            voltage_v=11.4,
+            current_a=12.0 / 11.4,
+            remaining_wh=self.full * self.pct / 100.0,
+            full_charge_wh=self.full,
+            design_wh=self.design,
+            cycle_count=100,
+            temp_c=35.0,
+            present=True,
+            source="fake",
+        )
+        self.pct = max(0.0, self.pct - self.step)
+        return r
+
+    def static_info(self):
+        return {
+            "design_wh": 60.0, "full_charge_wh": 50.0, "cycle_count": 100,
+            "manufacturer": "Fake", "model": "FB-1", "chemistry": 5,
+            "chemistry_desc": "锂离子 (Li-ion)",
+        }
+
+
+class NoBatteryProvider:
+    def read(self):
+        return Reading(ts=0.0, present=False, ac_online=True, source="fake")
+
+    def static_info(self):
+        return {"design_wh": None, "full_charge_wh": None, "cycle_count": None,
+                "manufacturer": None, "model": None, "chemistry": None, "chemistry_desc": None}
+
+
+def _run(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli.main(argv)
+    return code, buf.getvalue()
+
+
+class TestTestFlow(unittest.TestCase):
+    def test_full_test_flow(self):
+        fake = FakeProvider()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["test", "--profile", "idle", "-i", "0.01",
+                                  "--stop-at", "90", "--out", tmp, "--name", "集成测试"])
+            self.assertEqual(code, 0)
+            dirs = [p for p in Path(tmp).iterdir() if p.is_dir()]
+            self.assertEqual(len(dirs), 1)
+            rd = dirs[0]
+            for name in ("data.csv", "meta.json", "summary.json", "report.html"):
+                self.assertTrue((rd / name).exists(), name)
+
+            data = (rd / "data.csv").read_text(encoding="utf-8").strip().splitlines()
+            n = len(data) - 1
+            self.assertGreaterEqual(n, 4)                   # 每次采样下降 2%，停在 90%
+            last_percent = float(data[-1].split(",")[2])
+            self.assertAlmostEqual(last_percent, 90.0, places=2)
+
+            html = (rd / "report.html").read_text(encoding="utf-8")
+            self.assertIn("集成测试", html)
+            self.assertIn("电量曲线", html)
+            self.assertIn("预计续航", out)
+
+            # report 子命令能从运行目录重新生成
+            code2, out2 = _run(["report", str(rd)])
+            self.assertEqual(code2, 0)
+            self.assertIn("预计续航", out2)
+
+    def test_rejects_when_ac_online(self):
+        fake = FakeProvider(ac=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["test", "--profile", "idle", "--out", tmp])
+        self.assertEqual(code, 2)
+        self.assertIn("电源", out)
+
+    def test_rejects_without_battery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
+                code, out = _run(["test", "--profile", "idle", "--out", tmp])
+        self.assertEqual(code, 2)
+        self.assertIn("未检测到电池", out)
+
+    def test_min_start_check(self):
+        fake = FakeProvider(start=50.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["test", "--profile", "idle", "--out", tmp, "--min-start", "90"])
+        self.assertEqual(code, 2)
+        self.assertIn("低于", out)
+
+
+class TestOtherCommands(unittest.TestCase):
+    def test_demo_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = _run(["demo", "--out", tmp])
+            self.assertEqual(code, 0)
+            rd = Path(tmp) / "demo-latest"
+            self.assertTrue((rd / "report.html").exists())
+            self.assertIn("预计续航", out)
+
+    def test_monitor_writes_csv(self):
+        fake = FakeProvider()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "mon.csv"
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["monitor", "-i", "0.01", "-d", "0.05", "--csv", str(csv_path)])
+            self.assertEqual(code, 0)
+            self.assertTrue(csv_path.exists())
+            rows = csv_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertGreater(len(rows), 2)
+
+    def test_info_without_battery(self):
+        with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
+            code, out = _run(["info"])
+        self.assertEqual(code, 2)
+        self.assertIn("未检测到电池", out)
+
+    def test_info_with_battery(self):
+        with mock.patch.object(cli, "create_provider", lambda: FakeProvider()):
+            code, out = _run(["info"])
+        self.assertEqual(code, 0)
+        self.assertIn("电池健康度", out)
+        self.assertIn("放电功率", out)
+
+    def test_doctor_runs(self):
+        with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
+            code, out = _run(["doctor"])
+        self.assertEqual(code, 0)
+        self.assertIn("数据源", out)
+
+    def test_no_args_prints_help_in_non_tty(self):
+        # 非交互环境（stdout 被捕获）下无参数应打印帮助并返回 0，不能卡在菜单
+        code, out = _run([])
+        self.assertEqual(code, 0)
+        self.assertIn("usage", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
