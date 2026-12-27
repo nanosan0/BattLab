@@ -1211,7 +1211,11 @@ class MainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        scroll.viewport().setStyleSheet("background: transparent;")
+        # 注意：必须带选择器限定只作用于 viewport 本身，否则无选择器的
+        # background: transparent 会级联到内部按钮/输入框，覆盖它们的 QSS 背景
+        # （明亮主题下「开始测试」按钮会变成白底白字）
+        scroll.viewport().setObjectName("ctrlViewport")
+        scroll.viewport().setStyleSheet("QWidget#ctrlViewport { background: transparent; }")
         card_v.addWidget(scroll, 1)
 
         inner = QWidget()
