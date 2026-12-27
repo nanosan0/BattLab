@@ -93,13 +93,13 @@ QMainWindow, QWidget#root {{ background: {c['bg']}; }}
 QLabel {{ color: {c['text']}; background: transparent; }}
 QFrame#card {{ background: {c['panel']}; border: 1px solid {c['edge']}; border-radius: 10px; }}
 QLabel[cls="h1"] {{ font-size: 20px; font-weight: 700; }}
-QLabel[cls="sub"] {{ color: {c['muted']}; font-size: 11px; }}
-QLabel[cls="cardtitle"] {{ font-size: 13px; font-weight: 700; }}
-QLabel[cls="field"] {{ color: {c['muted']}; font-size: 12px; }}
-QLabel[cls="hint"] {{ color: {c['faint']}; font-size: 11px; }}
-QLabel[cls="muted"] {{ color: {c['muted']}; font-size: 12px; }}
-QLabel[cls="kv"] {{ font-size: 13px; font-weight: 600; }}
-QLabel[cls="statk"] {{ color: {c['faint']}; font-size: 11px; }}
+QLabel[cls="sub"] {{ color: {c['muted']}; font-size: 12px; }}
+QLabel[cls="cardtitle"] {{ font-size: 14px; font-weight: 700; }}
+QLabel[cls="field"] {{ color: {c['muted']}; font-size: 13px; }}
+QLabel[cls="hint"] {{ color: {c['faint']}; font-size: 12px; }}
+QLabel[cls="muted"] {{ color: {c['muted']}; font-size: 13px; }}
+QLabel[cls="kv"] {{ font-size: 14px; font-weight: 600; }}
+QLabel[cls="statk"] {{ color: {c['faint']}; font-size: 12px; }}
 QLabel[cls="bigtime"] {{ color: #f59e0b; font-size: 36px; font-weight: 700; }}
 QLabel[cls="bigval"] {{ color: {c['text']}; font-size: 22px; font-weight: 700; }}
 
@@ -125,7 +125,7 @@ QPushButton[kind="tab"] {{ background: {c['bg']}; border: 1px solid {c['edge']};
 QPushButton[kind="tab"]:checked {{ background: #1d4ed8; border-color: #3b82f6; color: #ffffff; font-weight: 600; }}
 
 QLineEdit, QComboBox {{ background: {c['input']}; border: 1px solid {c['edge']}; border-radius: 6px;
-                       padding: 6px 8px; color: {c['text']}; font-size: 12px; min-height: 16px; }}
+                       padding: 6px 8px; color: {c['text']}; font-size: 13px; min-height: 18px; }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {c['input_focus']}; }}
 QComboBox QAbstractItemView {{ background: {c['item']}; color: {c['text']}; border: 1px solid {c['btn_edge']};
                               selection-background-color: {c['sel']}; outline: 0; }}
@@ -151,7 +151,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: tran
 QDialog, QMessageBox {{ background: {c['dialog']}; }}
 QMessageBox QLabel {{ color: {c['text']}; }}
 
-QCheckBox {{ color: {c['text']}; font-size: 12px; spacing: 7px; }}
+QCheckBox {{ color: {c['text']}; font-size: 13px; spacing: 7px; }}
 QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 3px;
                        border: 1px solid {c['btn_edge']}; background: {c['input']}; }}
 QCheckBox::indicator:hover {{ border-color: {c['input_focus']}; }}
@@ -754,9 +754,9 @@ class MainWindow(QMainWindow):
 
         body = QHBoxLayout()
         body.setSpacing(10)
-        body.addWidget(self._build_control_card(), 30)
-        body.addWidget(self._build_battery_card(), 24)
-        body.addWidget(self._build_status_card(), 30)
+        body.addWidget(self._build_control_card(), 34)
+        body.addWidget(self._build_battery_card(), 22)
+        body.addWidget(self._build_status_card(), 28)
         outer.addLayout(body)
 
         bottom = QHBoxLayout()
@@ -785,7 +785,7 @@ class MainWindow(QMainWindow):
         card.setObjectName("card")
         v = QVBoxLayout(card)
         v.setContentsMargins(14, 12, 14, 12)
-        v.setSpacing(8)
+        v.setSpacing(9)
         if title:
             v.addWidget(_lbl(title, "cardtitle"))
         return card, v
@@ -1517,7 +1517,7 @@ def main(api: Optional[GuiApi] = None) -> int:
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app.setStyle("Fusion")
-    app.setFont(QFont("Microsoft YaHei UI", 9))
+    app.setFont(QFont("Microsoft YaHei UI", 10))
     icon = _res_path("assets", "battlab.ico")
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
