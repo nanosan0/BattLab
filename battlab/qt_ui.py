@@ -433,7 +433,7 @@ class ChartWidget(QWidget):
 
         self._draw_filled_line(p, pts, c, px, mt, ph)
 
-    # ---- 综合：多指标叠加（各自归一化到 0-100） ----
+    # ---- 综合：多指标叠加（各自归一化到 0-100，纵轴自适应） ----
     def _paint_overview(self, p: QPainter, ml: int, mt: int, pw: int, ph: int) -> None:
         xmax = 30.0
         any_pts = False
@@ -444,11 +444,6 @@ class ChartWidget(QWidget):
                 xmax = max(xmax, max(t for t, _ in pts))
         xmax = max(xmax, 30.0)
         xstep = _nice_step(xmax / 5.0)
-
-        f = QFont("Microsoft YaHei UI")
-        f.setPixelSize(10)
-        p.setFont(f)
-        self._draw_grid(p, ml, mt, pw, ph, 0.0, 100.0, 20.0, xmax, xstep, self.width())
 
         if not any_pts:
             self._draw_empty(p, ml, mt, pw, ph)
@@ -462,18 +457,51 @@ class ChartWidget(QWidget):
                 mx = max((v for _, v in pts), default=1.0)
                 norms[key] = max(1.0, mx)
 
+        # 先算出每条曲线的归一化坐标（0-100 空间）
+        series_norm: List[Tuple[str, List[Tuple[float, float]], QColor]] = []
         for key, idx, lbl, color in _OVERVIEW_SERIES:
             pts = self._series(idx)
             if len(pts) < 2:
                 continue
             norm = norms.get(key, 100.0)
-            c = QColor(color)
+            np_ = [(t, val / norm * 100.0) for t, val in pts]
+            series_norm.append((lbl, np_, QColor(color)))
 
-            def px(t: float, val: float, _norm: float = norm) -> QPointF:
-                v = val / _norm * 100.0
-                return QPointF(ml + (t / xmax) * pw, mt + ph - (v / 100.0) * ph)
+        if not series_norm:
+            self._draw_empty(p, ml, mt, pw, ph)
+            return
 
-            self._draw_line(p, pts, c, px)
+        # 纵轴自适应：只基于「百分比类」指标（电量/CPU/内存）的实际范围，
+        # 功率/CPU功耗这类归一化曲线不参与，避免功率为 0 时把纵轴拖到负数。
+        pct_vals: List[float] = []
+        for key, idx, lbl, color in _OVERVIEW_SERIES:
+            if key not in ("power", "cpu_power"):
+                pts = self._series(idx)
+                if len(pts) >= 2:
+                    pct_vals.extend(v for _, v in pts)
+        if pct_vals:
+            v_min = min(pct_vals)
+            v_max = max(pct_vals)
+        else:
+            v_min, v_max = 0.0, 100.0
+        span = v_max - v_min
+        if span < 1e-6:
+            span = 10.0          # 数据近乎水平时给一个默认幅度，让曲线居中
+        pad = span * 0.15
+        y0 = max(0.0, v_min - pad)
+        y1 = min(100.0, v_max + pad)
+        if y1 - y0 < 1e-6:
+            y0, y1 = 0.0, 100.0
+
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(10)
+        p.setFont(f)
+        self._draw_grid(p, ml, mt, pw, ph, y0, y1, (y1 - y0) / 4.0, xmax, xstep, self.width())
+
+        for _lbl, np_, c in series_norm:
+            def px(t: float, val: float) -> QPointF:
+                return QPointF(ml + (t / xmax) * pw, mt + ph - (val - y0) / (y1 - y0) * ph)
+            self._draw_line(p, np_, c, px)
 
         # 图例
         self._draw_legend(p, ml, mt, pw)
@@ -1317,11 +1345,15 @@ class MainWindow(QMainWindow):
         self.v_gpu.setText(f"{gv:.0f}%" if gv is not None else "--")
         self.v_state.setText({"idle": "空闲", "running": "测试中", "done": "已完成"}.get(st, st))
 
-        # 预计可用续航：剩余能量(Wh) ÷ 当前放电功率(W)
+        # 预计可用续航：优先用系统/后端的预估（remaining_wh÷功率 或系统 EstimatedTime），
+        # 否则回退到 满充容量×电量% ÷ 放电功率 自算；都不行显示 --
         est_pw = (t.get("power_w") if st != "idle" else b.get("power_w"))
         full_wh = b.get("full_wh")
         pct_est = t.get("percent") if st != "idle" else b.get("percent")
-        if (full_wh and pct_est is not None and est_pw and abs(est_pw) > 0.1):
+        eta_min = b.get("eta_min")
+        if eta_min is not None and eta_min > 0:
+            self.v_est.setText(_hm(eta_min))
+        elif (full_wh and pct_est is not None and est_pw and abs(est_pw) > 0.1):
             remain_wh = full_wh * (pct_est / 100.0)
             est_h = remain_wh / abs(est_pw)
             self.v_est.setText(_hm(est_h * 60.0))

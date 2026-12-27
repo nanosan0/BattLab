@@ -126,6 +126,9 @@ def _battery_dict(r, st: Dict[str, Any]) -> Dict[str, Any]:
     eta = None
     if r.remaining_wh and power and power > 0.05:
         eta = round(r.remaining_wh / power * 60.0, 1)
+    elif getattr(r, "estimated_time_min", None) is not None:
+        # Surface 等设备 Rate 不可靠时，回退到系统预估剩余时间
+        eta = round(float(r.estimated_time_min), 1)
     cycles = r.cycle_count if r.cycle_count is not None else st.get("cycle_count")
     key = _status_key(r)
     simulated = getattr(r, "source", "") == "virtual"

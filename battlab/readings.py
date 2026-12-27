@@ -20,7 +20,6 @@ CSV_FIELDS = [
     "power_w", "voltage_v", "current_a", "remaining_wh", "full_charge_wh",
     "design_wh", "cycle_count", "temp_c", "present", "source",
 ]
-
 _INT_FIELDS = {"cycle_count"}
 
 
@@ -41,6 +40,7 @@ class Reading:
     design_wh: Optional[float] = None
     cycle_count: Optional[int] = None
     temp_c: Optional[float] = None
+    estimated_time_min: Optional[float] = None  # 系统预估剩余续航（分钟）
     present: Optional[bool] = None
     source: str = ""
 

@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .readings import Reading
@@ -83,13 +84,16 @@ class _SYSTEM_POWER_STATUS(ctypes.Structure):
 
 
 class _SYSTEM_BATTERY_STATE(ctypes.Structure):
+    # 注意：Tag 是 BYTE（1 字节），不是 ULONG。此前误写成 c_ulong 导致
+    # MaxCapacity/RemainingCapacity/Rate/EstimatedTime 全部偏移 3 字节，
+    # Surface 等设备上功率读成 0、剩余容量异常。
     _fields_ = [
         ("AcOnLine", ctypes.c_ubyte),
         ("BatteryPresent", ctypes.c_ubyte),
         ("Charging", ctypes.c_ubyte),
         ("Discharging", ctypes.c_ubyte),
         ("Spare1", ctypes.c_ubyte * 3),
-        ("Tag", ctypes.c_ulong),
+        ("Tag", ctypes.c_ubyte),
         ("MaxCapacity", ctypes.c_ulong),
         ("RemainingCapacity", ctypes.c_ulong),
         ("Rate", ctypes.c_long),
@@ -124,6 +128,9 @@ class WindowsProvider(BatteryProvider):
         self._static: Optional[Dict[str, Any]] = None
         self._wmi: Dict[str, Any] = {}
         self._wmi_ts = 0.0
+        # 容量差分功率估算（Surface 等 Rate 字段不可靠时的最终兜底）
+        self._last_pct: Optional[float] = None
+        self._last_pct_ts: float = 0.0
 
     # ---- 每次采样 ----
     def read(self) -> Reading:
@@ -137,6 +144,9 @@ class WindowsProvider(BatteryProvider):
             r.ac_online = bool(ms.ACLineStatus)
         if 0 <= ms.BatteryLifePercent <= 100:
             r.percent = float(ms.BatteryLifePercent)
+        # 系统预估剩余续航（秒）——Surface 等设备上 Rate 不可靠时的重要兜底
+        if ms.BatteryLifeTime != 0xFFFFFFFF and ms.BatteryLifeTime != 0:
+            r.estimated_time_min = ms.BatteryLifeTime / 60.0
 
         # 主数据源：powrprof
         if self._powrprof is not None:
@@ -161,6 +171,9 @@ class WindowsProvider(BatteryProvider):
                     if bs.Rate != 0 and abs(bs.Rate) < 1_000_000:
                         # powrprof: 正=充电，负=放电；本项目约定 放电为正
                         r.power_w = -bs.Rate / 1000.0
+                    # powrprof 的预估剩余时间（秒），比 GetSystemPowerStatus 更细
+                    if bs.EstimatedTime != 0xFFFFFFFF and bs.EstimatedTime != 0:
+                        r.estimated_time_min = bs.EstimatedTime / 60.0
 
         # 兜底：用 kernel32 的 BatteryFlag 判断电池是否存在
         if r.present is None:
@@ -191,8 +204,37 @@ class WindowsProvider(BatteryProvider):
                 r.temp_c = w["temp_c"]
             if r.power_w is None and w.get("power_w") is not None:
                 r.power_w = w["power_w"]
+            # 容量 / 电量兜底（Win32_Battery，Surface 等设备 root\\WMI 类可能缺失）
+            if r.full_charge_wh is None and w.get("full_wh") is not None:
+                r.full_charge_wh = w["full_wh"]
+            if r.design_wh is None and w.get("design_wh") is not None:
+                r.design_wh = w["design_wh"]
+            if r.percent is None and w.get("remain_pct") is not None:
+                pct = w["remain_pct"]
+                if 0 <= pct <= 100:
+                    r.percent = float(pct)
         if r.current_a is None and r.power_w is not None and r.voltage_v:
             r.current_a = r.power_w / r.voltage_v
+
+        # 最终兜底：容量差分法估算放电功率。
+        # Surface 等设备的 powrprof.Rate 与 WMI DischargeRate 常返回 0，
+        # 但电量百分比可靠，用 Δ(电量% × 满充容量) / Δt 估算功率。
+        discharging_like = bool(r.discharging) or (r.ac_online is False)
+        if r.power_w in (None, 0.0) and discharging_like and r.percent is not None \
+                and r.full_charge_wh and self._last_pct is not None:
+            dt = now - self._last_pct_ts
+            if dt >= 2.0:  # 至少 2 秒间隔，避免噪声
+                d_wh = (self._last_pct - r.percent) / 100.0 * r.full_charge_wh
+                if d_wh > 0:
+                    est_w = d_wh / (dt / 3600.0)  # Wh → W
+                    if 0.05 < est_w < 200.0:
+                        r.power_w = est_w
+        # 更新差分基准
+        if r.percent is not None:
+            if self._last_pct is None or abs(r.percent - self._last_pct) >= 0.1 \
+                    or now - self._last_pct_ts >= 5.0:
+                self._last_pct = r.percent
+                self._last_pct_ts = now
 
         return r
 
@@ -218,6 +260,14 @@ class WindowsProvider(BatteryProvider):
                 "if($fc){$o.full_mwh=[double]$fc.FullChargedCapacity};"
                 "$cc=Get-CimInstance -Namespace root/WMI -ClassName BatteryCycleCount | Select-Object -First 1;"
                 "if($cc){$o.cycle_count=[int]$cc.CycleCount};"
+                # 兜底：root\\cimv2\\Win32_Battery（Surface 等设备 root\\WMI 类可能缺失）
+                "if(-not $o.design_mwh -or -not $o.full_mwh){"
+                "$w=Get-CimInstance -Namespace root/cimv2 -ClassName Win32_Battery | Select-Object -First 1;"
+                "if($w){"
+                "if(-not $o.design_mwh -and $w.DesignCapacity){$o.design_mwh=[double]$w.DesignCapacity};"
+                "if(-not $o.full_mwh -and $w.FullChargeCapacity){$o.full_mwh=[double]$w.FullChargeCapacity};"
+                "if(-not $o.model -and $w.Name){$o.model=[string]$w.Name};"
+                "if(-not $o.manufacturer -and $w.Manufacturer){$o.manufacturer=[string]$w.Manufacturer}}};"
                 "$o|ConvertTo-Json -Compress"
             )
             data = self._run_ps_json(script) or {}
@@ -240,8 +290,90 @@ class WindowsProvider(BatteryProvider):
                 if chem_i is not None:
                     info["chemistry"] = chem_i
                     info["chemistry_desc"] = _CHEMISTRY.get(chem_i, f"未知({chem_i})")
+        # Surface 等设备：root\\WMI 与 Win32_Battery 都可能读不到设计容量，
+        # 回退到 powercfg /batteryreport 官方报告解析（兼容性最好）。
+        if info["design_wh"] is None or info["full_charge_wh"] is None:
+            pc = self._powercfg_battery_report()
+            if pc.get("design_wh") and info["design_wh"] is None:
+                info["design_wh"] = pc["design_wh"]
+            if pc.get("full_charge_wh") and info["full_charge_wh"] is None:
+                info["full_charge_wh"] = pc["full_charge_wh"]
+            if pc.get("cycle_count") is not None and info["cycle_count"] is None:
+                info["cycle_count"] = pc["cycle_count"]
         self._static = info
         return info
+
+    def _powercfg_battery_report(self) -> Dict[str, Any]:
+        """用 powercfg /batteryreport 解析设计容量/满充容量/循环次数。
+
+        WMI 底层接口在 Surface 等设备上可能缺失或单位异常，powercfg 是
+        Windows 官方工具、兼容性最好，作为最后兜底。仅在此处按需调用一次。
+        """
+        out: Dict[str, Any] = {"design_wh": None, "full_charge_wh": None, "cycle_count": None}
+        if os.name != "nt":
+            return out
+        try:
+            import tempfile
+            report = Path(tempfile.gettempdir()) / f"battlab_batteryreport_{os.getpid()}.html"
+            proc = subprocess.run(
+                ["powercfg", "/batteryreport", "/output", str(report)],
+                capture_output=True, timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0 or not report.exists():
+                return out
+            html = report.read_text(encoding="utf-8", errors="replace")
+            try:
+                report.unlink()
+            except OSError:
+                pass
+        except Exception:
+            return out
+
+        def _find_capacity(label: str) -> Optional[float]:
+            # 匹配 "DESIGN CAPACITY ... 48,870 mWh" 结构，兼容两种 HTML：
+            #   1) <td class="label">DESIGN CAPACITY</td><td>48,870 mWh</td>
+            #   2) <td><span>DESIGN CAPACITY</span></td><td>48,870 mWh</td>
+            m = re.search(
+                rf"{label}</(?:span|td)>.*?<td[^>]*>\s*([\d,]+(?:\.\d+)?)\s*(mWh|mAh)\s*</td>",
+                html, re.IGNORECASE | re.DOTALL,
+            )
+            if not m:
+                return None
+            try:
+                value = float(m.group(1).replace(",", ""))
+            except ValueError:
+                return None
+            unit = m.group(2).lower()
+            if unit == "mah":
+                # mAh 需要电压换算成 Wh；拿不到电压就按 11.1V 估算（锂电标称）
+                volt = 11.1
+                vm = re.search(r"([\d.]+)\s*V\b", html)
+                if vm:
+                    try:
+                        volt = float(vm.group(1))
+                    except ValueError:
+                        volt = 11.1
+                value = value * volt / 1000.0
+            else:
+                value = value / 1000.0  # mWh -> Wh
+            return value
+
+        # powercfg 报告的 Installed batteries 表格里，DESIGN/FULL CHARGE CAPACITY
+        # 通常成对出现；容量历史表里也有，但历史值可能为空，故先取 Installed batteries。
+        design = _find_capacity("DESIGN CAPACITY")
+        full = _find_capacity("FULL CHARGE CAPACITY")
+        if design:
+            out["design_wh"] = round(design, 2)
+        if full:
+            out["full_charge_wh"] = round(full, 2)
+        cm = re.search(r"CYCLE COUNT</(?:span|td)>.*?<td[^>]*>\s*([\d,]+)", html, re.IGNORECASE | re.DOTALL)
+        if cm:
+            try:
+                out["cycle_count"] = int(cm.group(1).replace(",", ""))
+            except ValueError:
+                pass
+        return out
 
     # ---- PowerShell 辅助 ----
     def _query_wmi_dynamic(self) -> Optional[Dict[str, Any]]:
@@ -256,6 +388,13 @@ class WindowsProvider(BatteryProvider):
             "if($b.ChargeRate -gt 0){$o.charge_mw=[double]$b.ChargeRate}};"
             "$t=Get-CimInstance -Namespace root/WMI -ClassName BatteryTemperature | Select-Object -First 1;"
             "if($t){$o.temp_dk=[double]$t.Temperature};"
+            # 兜底：root\\cimv2\\Win32_Battery（Surface 等设备兼容性更好，提供容量/状态）
+            "$w=Get-CimInstance -Namespace root/cimv2 -ClassName Win32_Battery | Select-Object -First 1;"
+            "if($w){"
+            "if(-not $o.voltage_mv -and $w.DesignVoltage){$o.voltage_mv=[double]$w.DesignVoltage};"
+            "if($w.DesignCapacity){$o.design_mwh=[double]$w.DesignCapacity};"
+            "if($w.FullChargeCapacity){$o.full_mwh=[double]$w.FullChargeCapacity};"
+            "if($w.EstimatedChargeRemaining -ne $null -and $w.EstimatedChargeRemaining -gt 0){$o.remain_pct=[double]$w.EstimatedChargeRemaining}};"
             "if($o.Count -gt 0){$o|ConvertTo-Json -Compress}"
         )
         data = self._run_ps_json(script)
@@ -273,6 +412,13 @@ class WindowsProvider(BatteryProvider):
                 temp_c = float(data["temp_dk"]) / 10.0 - 273.15
                 if -30.0 < temp_c < 130.0:
                     out["temp_c"] = temp_c
+            # 容量兜底（Win32_Battery，单位 mWh）
+            if data.get("design_mwh"):
+                out["design_wh"] = float(data["design_mwh"]) / 1000.0
+            if data.get("full_mwh"):
+                out["full_wh"] = float(data["full_mwh"]) / 1000.0
+            if data.get("remain_pct") is not None:
+                out["remain_pct"] = float(data["remain_pct"])
         except (TypeError, ValueError):
             return None
         return out
