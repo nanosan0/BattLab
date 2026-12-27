@@ -77,6 +77,10 @@ _THEMES: Dict[str, Dict[str, str]] = {
         "btn_pressed": "#16233e", "item": "#14213c", "sel": "#1d4ed8",
         "grid": "#182848", "grid2": "#16243f", "logbg": "#0a1426",
         "logtxt": "#b9c9e6", "dialog": "#121d33",
+        "cell_bg": "#0f1a33", "cell_edge": "#1e2f4f", "bigtime": "#f59e0b",
+        "dis_start_bg": "#123326", "dis_start_edge": "#163d2c", "dis_start_fg": "#4c7a63",
+        "dis_stop_bg": "#2a2418", "dis_stop_edge": "#3a3020", "dis_stop_fg": "#7a6a4a",
+        "dis_reset_bg": "#2a1a1c", "dis_reset_edge": "#3a2326", "dis_reset_fg": "#7a5559",
     },
     "light": {
         "bg": "#f4f6fb", "panel": "#ffffff", "edge": "#d7dce8",
@@ -86,16 +90,63 @@ _THEMES: Dict[str, Dict[str, str]] = {
         "btn_pressed": "#c8d3e6", "item": "#ffffff", "sel": "#3b82f6",
         "grid": "#e6ebf4", "grid2": "#edf1f8", "logbg": "#fbfcfe",
         "logtxt": "#334155", "dialog": "#ffffff",
+        "cell_bg": "#f8fafc", "cell_edge": "#e2e8f0", "bigtime": "#d97706",
+        "dis_start_bg": "#dcfce7", "dis_start_edge": "#86efac", "dis_start_fg": "#15803d",
+        "dis_stop_bg": "#fef3c7", "dis_stop_edge": "#fcd34d", "dis_stop_fg": "#b45309",
+        "dis_reset_bg": "#fee2e2", "dis_reset_edge": "#fca5a5", "dis_reset_fg": "#b91c1c",
+    },
+}
+
+# 文字强调色（随主题切换；明亮主题用更深一档的颜色保证白底可读性）
+_ACCENTS: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "blue": "#3b82f6", "green": "#22c55e", "orange": "#f59e0b",
+        "red": "#ef4444", "cyan": "#22d3ee", "muted": "#8ea3c6",
+        "faint": "#5d7297", "text": "#dbe6ff",
+    },
+    "light": {
+        "blue": "#2563eb", "green": "#15803d", "orange": "#c2410c",
+        "red": "#dc2626", "cyan": "#0e7490", "muted": "#5b6b84",
+        "faint": "#8a97ad", "text": "#1f2937",
+    },
+}
+
+# 自绘控件（电池圆环 / 曲线）调色板，随主题切换
+_PAINT_THEMES: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "chart_bg": "#0b1426", "grid": "#182848", "grid2": "#16243f",
+        "axis": "#6f84a8", "legend": "#8ea3c6", "badge": "#8fa6c8",
+        "empty": "#5d7297", "dot_edge": "#ffffff",
+        "gauge_track": "#1b2a47", "gauge_text": "#dbe6ff",
+        "gauge_dim": "#5d7297", "gauge_sub": "#8ea3c6",
+    },
+    "light": {
+        "chart_bg": "#ffffff", "grid": "#e2e8f0", "grid2": "#edf1f8",
+        "axis": "#64748b", "legend": "#475569", "badge": "#64748b",
+        "empty": "#8a97ad", "dot_edge": "#ffffff",
+        "gauge_track": "#e2e8f0", "gauge_text": "#1f2937",
+        "gauge_dim": "#8a97ad", "gauge_sub": "#5b6b84",
     },
 }
 
 
+def _acc(name: str) -> str:
+    """当前主题下某个强调色的色值（用于内联样式 / 自绘文字）。"""
+    pal = _ACCENTS.get(_CURRENT_THEME, _ACCENTS["light"])
+    return pal.get(name, pal["text"])
+
+
+def _paint_theme() -> Dict[str, str]:
+    return _PAINT_THEMES.get(_CURRENT_THEME, _PAINT_THEMES["light"])
+
+
 def _qss(theme: str) -> str:
-    c = _THEMES.get(theme, _THEMES["dark"])
+    c = _THEMES.get(theme, _THEMES["light"])
     return f"""
 QMainWindow, QWidget#root {{ background: {c['bg']}; }}
 QLabel {{ color: {c['text']}; background: transparent; }}
 QFrame#card {{ background: {c['panel']}; border: 1px solid {c['edge']}; border-radius: 10px; }}
+QFrame#cell {{ background: {c['cell_bg']}; border: 1px solid {c['cell_edge']}; border-radius: 8px; }}
 QLabel[cls="h1"] {{ font-size: 20px; font-weight: 700; }}
 QLabel[cls="sub"] {{ color: {c['muted']}; font-size: 12px; }}
 QLabel[cls="cardtitle"] {{ font-size: 14px; font-weight: 700; }}
@@ -104,7 +155,7 @@ QLabel[cls="hint"] {{ color: {c['faint']}; font-size: 12px; }}
 QLabel[cls="muted"] {{ color: {c['muted']}; font-size: 13px; }}
 QLabel[cls="kv"] {{ font-size: 14px; font-weight: 600; }}
 QLabel[cls="statk"] {{ color: {c['faint']}; font-size: 12px; }}
-QLabel[cls="bigtime"] {{ color: #f59e0b; font-size: 36px; font-weight: 700; }}
+QLabel[cls="bigtime"] {{ color: {c['bigtime']}; font-size: 36px; font-weight: 700; }}
 QLabel[cls="bigval"] {{ color: {c['text']}; font-size: 22px; font-weight: 700; }}
 
 QPushButton {{ background: {c['btn']}; color: {c['text']}; border: 1px solid {c['btn_edge']}; border-radius: 7px;
@@ -114,13 +165,13 @@ QPushButton:pressed {{ background: {c['btn_pressed']}; }}
 QPushButton:disabled {{ color: {c['faint']}; background: {c['bg']}; border-color: {c['edge']}; }}
 QPushButton[kind="start"] {{ background: #15803d; border-color: #16a34a; color: #ffffff; font-weight: 700; font-size: 14px; }}
 QPushButton[kind="start"]:hover {{ background: #16a34a; }}
-QPushButton[kind="start"]:disabled {{ background: #123326; border-color: #163d2c; color: #4c7a63; }}
+QPushButton[kind="start"]:disabled {{ background: {c['dis_start_bg']}; border-color: {c['dis_start_edge']}; color: {c['dis_start_fg']}; }}
 QPushButton[kind="stop"] {{ background: #b45309; border-color: #d97706; color: #ffffff; font-weight: 600; }}
 QPushButton[kind="stop"]:hover {{ background: #d97706; }}
-QPushButton[kind="stop"]:disabled {{ background: #2a2418; border-color: #3a3020; color: #7a6a4a; }}
+QPushButton[kind="stop"]:disabled {{ background: {c['dis_stop_bg']}; border-color: {c['dis_stop_edge']}; color: {c['dis_stop_fg']}; }}
 QPushButton[kind="reset"] {{ background: #991b1b; border-color: #b91c1c; color: #ffffff; font-weight: 600; }}
 QPushButton[kind="reset"]:hover {{ background: #b91c1c; }}
-QPushButton[kind="reset"]:disabled {{ background: #2a1a1c; border-color: #3a2326; color: #7a5559; }}
+QPushButton[kind="reset"]:disabled {{ background: {c['dis_reset_bg']}; border-color: {c['dis_reset_edge']}; color: {c['dis_reset_fg']}; }}
 QPushButton[kind="flat"] {{ background: transparent; border: 1px solid transparent; color: {c['muted']};
                            padding: 5px 8px; font-size: 12px; }}
 QPushButton[kind="flat"]:hover {{ background: {c['hover']}; color: {c['text']}; }}
@@ -301,9 +352,10 @@ class GaugeWidget(QWidget):
         cx, cy = w / 2.0, h / 2.0 - 4
         rect = QRectF(cx - side / 2.0, cy - side / 2.0, side, side)
         penw = max(10, int(side * 0.085))
+        pt = _paint_theme()
 
         # 底环
-        pen = QPen(QColor("#1b2a47"), penw)
+        pen = QPen(QColor(pt["gauge_track"]), penw)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         p.drawArc(rect, 0, 360 * 16)
@@ -327,7 +379,7 @@ class GaugeWidget(QWidget):
         f.setPixelSize(max(28, int(side * 0.205)))
         f.setBold(True)
         p.setFont(f)
-        p.setPen(QColor(C_TEXT) if pct is not None else QColor(C_FAINT))
+        p.setPen(QColor(pt["gauge_text"]) if pct is not None else QColor(pt["gauge_dim"]))
         txt = f"{pct:.0f}%" if pct is not None else "--"
         p.drawText(QRectF(rect.left(), cy - side * 0.20, side, side * 0.30),
                    Qt.AlignmentFlag.AlignCenter, txt)
@@ -336,7 +388,7 @@ class GaugeWidget(QWidget):
         f2 = QFont("Microsoft YaHei UI")
         f2.setPixelSize(12)
         p.setFont(f2)
-        p.setPen(QColor(C_MUTED))
+        p.setPen(QColor(pt["gauge_sub"]))
         st = self.state if self.present else "未检测到电池"
         p.drawText(QRectF(rect.left(), cy + side * 0.155, side, 22),
                    Qt.AlignmentFlag.AlignCenter, st)
@@ -688,7 +740,7 @@ class ChartWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor("#0b1426"))
+        p.fillRect(self.rect(), QColor(_paint_theme()["chart_bg"]))
 
         ml, mr, mt, mb = self.ML, self.MR, self.MT, self.MB
         pw, ph = w - ml - mr, h - mt - mb
@@ -716,7 +768,7 @@ class ChartWidget(QWidget):
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(10)
         p.setFont(f)
-        p.setPen(QColor("#8fa6c8"))
+        p.setPen(QColor(_paint_theme()["badge"]))
         parts = [f"窗口 {_fmt_window(eff)}"]
         if self._y_range is not None:
             parts.append("数值轴已缩放")
@@ -815,11 +867,12 @@ class ChartWidget(QWidget):
                    width: int) -> None:
         v = y0
         guard = 0
+        pt = _paint_theme()
         while v <= y1 + 1e-9 and guard < 30:
             y = mt + ph - (v - y0) / (y1 - y0) * ph
-            p.setPen(QPen(QColor("#182848"), 1))
+            p.setPen(QPen(QColor(pt["grid"]), 1))
             p.drawLine(QPointF(ml, y), QPointF(ml + pw, y))
-            p.setPen(QColor("#6f84a8"))
+            p.setPen(QColor(pt["axis"]))
             p.drawText(QRectF(2, y - 8, ml - 8, 16),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                        f"{v:.0f}")
@@ -830,22 +883,22 @@ class ChartWidget(QWidget):
         guard = 0
         while v <= xmax + 1e-9 and guard < 30:
             x = ml + (v / xmax) * pw
-            p.setPen(QPen(QColor("#16243f"), 1))
+            p.setPen(QPen(QColor(pt["grid2"]), 1))
             p.drawLine(QPointF(x, mt), QPointF(x, mt + ph))
-            p.setPen(QColor("#6f84a8"))
+            p.setPen(QColor(pt["axis"]))
             p.drawText(QRectF(x - 24, mt + ph + 4, 48, 14),
                        Qt.AlignmentFlag.AlignCenter, f"{v:.0f}")
             v += xstep
             guard += 1
 
-        p.setPen(QColor("#6f84a8"))
+        p.setPen(QColor(pt["axis"]))
         p.drawText(QRectF(ml, mt + ph + 16, pw, 12), Qt.AlignmentFlag.AlignRight, "时间（秒）")
 
     def _draw_empty(self, p: QPainter, ml: int, mt: int, pw: int, ph: int) -> None:
         f2 = QFont("Microsoft YaHei UI")
         f2.setPixelSize(13)
         p.setFont(f2)
-        p.setPen(QColor(C_FAINT))
+        p.setPen(QColor(_paint_theme()["empty"]))
         p.drawText(QRectF(ml, mt, pw, ph), Qt.AlignmentFlag.AlignCenter, "等待采样数据…")
 
     def _draw_filled_line(self, p: QPainter, pts: List[Tuple[float, float]],
@@ -880,7 +933,7 @@ class ChartWidget(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(color, 2))
         p.drawPath(line)
-        p.setPen(QPen(QColor("#ffffff"), 1.5))
+        p.setPen(QPen(QColor(_paint_theme()["dot_edge"]), 1.5))
         p.setBrush(QBrush(color))
         p.drawEllipse(px(*pts[-1]), 3.0, 3.0)
 
@@ -893,7 +946,7 @@ class ChartWidget(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(QColor(color)))
             p.drawRect(QRectF(x, y, 10, 3))
-            p.setPen(QColor(C_MUTED))
+            p.setPen(QColor(_paint_theme()["legend"]))
             f = QFont("Microsoft YaHei UI")
             f.setPixelSize(10)
             p.setFont(f)
@@ -1041,6 +1094,7 @@ class MainWindow(QMainWindow):
         self._reports_dialog: Optional[ReportsDialog] = None
         self._history: List[List[Any]] = []   # [时间秒, 电量%, 功率W, cpu%, cpu功耗W, 内存%]
         self._hist_t0: Optional[float] = None
+        self._accent_labels: List[Tuple[QLabel, str]] = []   # 随主题刷新颜色的数值标签
 
         self.setWindowTitle("BattLab · 笔记本电池健康与续航测试")
         self.resize(1290, 870)
@@ -1103,7 +1157,7 @@ class MainWindow(QMainWindow):
                                                    Qt.TransformationMode.SmoothTransformation))
         else:
             ic.setText("●")
-            ic.setStyleSheet(f"color: {C_BLUE}; font-size: 20px;")
+            ic.setStyleSheet(f"color: {_acc('blue')}; font-size: 20px;")
         h.addWidget(ic)
         col = QVBoxLayout()
         col.setSpacing(0)
@@ -1111,14 +1165,14 @@ class MainWindow(QMainWindow):
         col.addWidget(_lbl(f"BattLab v{__version__} · 电量 / 功率 / 健康度 / 续航评测", "sub"))
         h.addLayout(col)
         h.addStretch(1)
-        self.btn_theme = QPushButton("☀ 明亮")
+        self.btn_theme = QPushButton("🌙 黑暗" if _CURRENT_THEME == "light" else "☀ 明亮")
         self.btn_theme.setProperty("kind", "flat")
         self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_theme.setToolTip("切换界面明亮 / 黑暗主题")
         self.btn_theme.clicked.connect(self._on_toggle_theme)
         h.addWidget(self.btn_theme)
         self.lbl_pill = QLabel("● 就绪")
-        self.lbl_pill.setStyleSheet(f"color: {C_MUTED}; font-size: 13px; font-weight: 600;")
+        self.lbl_pill.setStyleSheet(f"color: {_acc('muted')}; font-size: 13px; font-weight: 600;")
         h.addWidget(self.lbl_pill)
         return h
 
@@ -1130,6 +1184,15 @@ class MainWindow(QMainWindow):
         new_theme = "light" if _CURRENT_THEME == "dark" else "dark"
         _apply_theme(app, new_theme)
         self.btn_theme.setText("🌙 黑暗" if new_theme == "light" else "☀ 明亮")
+        # 刷新内联样式的强调色 / 状态文字
+        self._refresh_accents()
+        try:
+            self._sync_low_stop_ui()
+            self._sync_gfx_hint()
+            self._sync_virtual_label()
+            self._tick()
+        except Exception:
+            pass
         # 让图表跟随主题刷新（曲线 / 电池环背景）
         for w in (self.chart, self.meter):
             try:
@@ -1357,30 +1420,27 @@ class MainWindow(QMainWindow):
 
         grid = QGridLayout()
         grid.setSpacing(8)
-        self.v_cpu = self._cell(grid, 0, 0, "CPU 使用率", "--", C_BLUE)
-        self.v_mem = self._cell(grid, 0, 1, "内存使用率", "--", C_CYAN)
-        self.v_cpu_power = self._cell(grid, 0, 2, "CPU 功耗", "--", C_RED)
-        self.v_power = self._cell(grid, 1, 0, "电池放电功率", "N/A", C_ORANGE)
-        self.v_temp = self._cell(grid, 1, 1, "电池温度", "--", C_RED)
-        self.v_gpu = self._cell(grid, 1, 2, "GPU 使用率", "--", C_CYAN)
+        self.v_cpu = self._cell(grid, 0, 0, "CPU 使用率", "--", "blue")
+        self.v_mem = self._cell(grid, 0, 1, "内存使用率", "--", "cyan")
+        self.v_cpu_power = self._cell(grid, 0, 2, "CPU 功耗", "--", "red")
+        self.v_power = self._cell(grid, 1, 0, "电池放电功率", "N/A", "orange")
+        self.v_temp = self._cell(grid, 1, 1, "电池温度", "--", "red")
+        self.v_gpu = self._cell(grid, 1, 2, "GPU 使用率", "--", "cyan")
         v.addLayout(grid)
 
         grid2 = QGridLayout()
         grid2.setSpacing(6)
-        self.v_avg = self._cell(grid2, 0, 0, "平均功率", "--", C_GREEN)
-        self.v_samples = self._cell(grid2, 0, 1, "采样点", "0", C_BLUE)
-        self.v_est = self._cell(grid2, 0, 2, "预计续航", "--", C_ORANGE)
-        self.v_state = self._cell(grid2, 0, 3, "测试状态", "空闲", C_MUTED)
+        self.v_avg = self._cell(grid2, 0, 0, "平均功率", "--", "green")
+        self.v_samples = self._cell(grid2, 0, 1, "采样点", "0", "blue")
+        self.v_est = self._cell(grid2, 0, 2, "预计续航", "--", "orange")
+        self.v_state = self._cell(grid2, 0, 3, "测试状态", "空闲", "muted")
         v.addLayout(grid2)
         v.addStretch(1)
         return card
 
-    def _cell(self, grid: QGridLayout, r: int, c: int, key: str, val: str, color: str) -> QLabel:
+    def _cell(self, grid: QGridLayout, r: int, c: int, key: str, val: str, accent: str) -> QLabel:
         cell = QFrame()
         cell.setObjectName("cell")
-        cell.setStyleSheet(
-            "QFrame#cell { background: #0f1a33; border: 1px solid #1e2f4f; border-radius: 8px; }"
-        )
         v = QVBoxLayout(cell)
         v.setContentsMargins(8, 6, 8, 6)
         v.setSpacing(1)
@@ -1389,10 +1449,16 @@ class MainWindow(QMainWindow):
         v.addWidget(k)
         lab = QLabel(val)
         lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lab.setStyleSheet(f"font-size: 17px; font-weight: 700; color: {color};")
+        lab.setStyleSheet(f"font-size: 17px; font-weight: 700; color: {_acc(accent)};")
+        self._accent_labels.append((lab, accent))
         v.addWidget(lab)
         grid.addWidget(cell, r, c)
         return lab
+
+    def _refresh_accents(self) -> None:
+        """主题切换后刷新内联样式的强调色标签。"""
+        for lab, accent in self._accent_labels:
+            lab.setStyleSheet(f"font-size: 17px; font-weight: 700; color: {_acc(accent)};")
 
     def _build_chart_card(self) -> QFrame:
         card, v = self._card(None)
@@ -1569,7 +1635,7 @@ class MainWindow(QMainWindow):
             self.lbl_low_stop.setStyleSheet("")
         else:
             self.lbl_low_stop.setText("关闭：测到手动停止 / 电量耗尽")
-            self.lbl_low_stop.setStyleSheet(f"color: {C_ORANGE}; font-size: 11px;")
+            self.lbl_low_stop.setStyleSheet(f"color: {_acc('orange')}; font-size: 11px;")
 
     def _sync_gfx_hint(self) -> None:
         """根据场景 + 图形负载下拉更新提示文字。"""
@@ -1584,7 +1650,7 @@ class MainWindow(QMainWindow):
                 f"仿真场景轮换：{scenario_brief(DEFAULT_ROUND_MINUTES)}"
                 " · CPU 与图形负载随场景自动切换"
             )
-            self.lbl_gfx.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
+            self.lbl_gfx.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
             return
         if key in REAL_PROFILES:
             # 真实应用负载：不叠加合成的图形 / CPU 负载，下拉禁用
@@ -1599,7 +1665,7 @@ class MainWindow(QMainWindow):
                 kind = REAL_SINGLE_PROFILES.get(key, "")
                 text = f"真实负载：{REAL_INFO.get(kind, {}).get('desc', '')}"
             self.lbl_gfx.setText(text)
-            self.lbl_gfx.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
+            self.lbl_gfx.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
             return
         self.cb_gfx.setEnabled(True)
         choice = self.cb_gfx.currentData() or "auto"
@@ -1610,7 +1676,7 @@ class MainWindow(QMainWindow):
         else:
             prefix = "自动 → " if choice == "auto" else ""
             self.lbl_gfx.setText(f"图形负载：{prefix}{gfx_desc(level)}")
-            self.lbl_gfx.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
+            self.lbl_gfx.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
 
     def _on_virtual_toggled(self, on: bool) -> None:
         r = self.api.set_virtual_battery(on)
@@ -1628,7 +1694,7 @@ class MainWindow(QMainWindow):
             self.lbl_virtual.setText(
                 "已跳过电池检测：使用虚拟电池（模拟数据 · 按真实时间放电），复位可重新充满"
             )
-            self.lbl_virtual.setStyleSheet(f"color: {C_CYAN}; font-size: 11px;")
+            self.lbl_virtual.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
         else:
             self.lbl_virtual.setText("未开启：使用真实电池数据（无电池时无法开始测试）")
             self.lbl_virtual.setStyleSheet("")
@@ -1711,17 +1777,17 @@ class MainWindow(QMainWindow):
 
         # 顶部状态
         if st == "running":
-            txt, col = ("● 测试中 · 虚拟电池" if virtual else "● 测试中"), C_GREEN
+            txt, col = ("● 测试中 · 虚拟电池" if virtual else "● 测试中"), _acc("green")
         elif not b.get("present"):
-            txt, col = "● 未检测到电池", C_ORANGE
+            txt, col = "● 未检测到电池", _acc("orange")
         elif virtual:
-            txt, col = "● 虚拟电池（模拟）", C_CYAN
+            txt, col = "● 虚拟电池（模拟）", _acc("cyan")
         elif b.get("status") == "charging":
-            txt, col = "● 充电中", C_ORANGE
+            txt, col = "● 充电中", _acc("orange")
         elif b.get("status") == "discharging":
-            txt, col = "● 放电中", C_GREEN
+            txt, col = "● 放电中", _acc("green")
         else:
-            txt, col = "● 就绪", C_MUTED
+            txt, col = "● 就绪", _acc("muted")
         self.lbl_pill.setText(txt)
         self.lbl_pill.setStyleSheet(f"color: {col}; font-size: 13px; font-weight: 600;")
 
@@ -1910,13 +1976,13 @@ class MainWindow(QMainWindow):
 # --------------------------------------------------------------------------
 # 入口
 # --------------------------------------------------------------------------
-_CURRENT_THEME = "dark"
+_CURRENT_THEME = "light"
 
 
 def _apply_theme(app: QApplication, theme: str) -> None:
     """应用明亮 / 黑暗主题：更新 QPalette 与 QSS。"""
     global _CURRENT_THEME
-    theme = theme if theme in _THEMES else "dark"
+    theme = theme if theme in _THEMES else "light"
     _CURRENT_THEME = theme
     c = _THEMES[theme]
     pal = app.palette()
@@ -1952,7 +2018,7 @@ def main(api: Optional[GuiApi] = None) -> int:
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
 
-    _apply_theme(app, os.environ.get("BATTLAB_THEME", "dark"))
+    _apply_theme(app, os.environ.get("BATTLAB_THEME", "light"))
 
     api = api or GuiApi()
     if os.environ.get("BATTLAB_VIRTUAL") == "1" and not api.use_virtual:
