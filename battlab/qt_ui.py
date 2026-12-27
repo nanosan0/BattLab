@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
@@ -33,7 +33,7 @@ from .gui import GuiApi, _res_path
 from .real import REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, probe_real
 from .real_web import DEFAULT_HOME_URL, DEFAULT_VIDEO_URL
 from .scenario import DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, SIM_PROFILE, real_scenario_brief, scenario_brief
-from .util import window_points
+from .util import CHART_MAX_SPAN, CHART_MIN_SPAN, clamp_view, window_points, zoom_window
 
 # --------------------------------------------------------------------------
 # 配色
@@ -359,24 +359,100 @@ _OVERVIEW_SERIES = [
     ("cpu_power", 4, "CPU功耗", C_RED),
     ("mem", 5, "内存", C_CYAN),
 ]
-# 实时曲线滑动时间窗口（秒）：始终只显示最近约 7 分钟。
-# 窗口化在绘制前由 window_points 统一完成（取 [最新时间-窗口, 最新时间] 并平移到 0 起），
+# 实时曲线滑动时间窗口（秒）：默认显示最近约 7 分钟，可用滚轮/按钮缩放时间轴。
+# 窗口化在绘制前统一完成（按最新时间戳取窗口并平移到 0 起点），
 # 不依赖调用方裁剪/归零时间戳，所以曲线永远填满图宽、持续右移滚动。
 CHART_WINDOW_SECONDS = 420.0
+# 时间轴缩放上下限（与 util.CHART_MIN_SPAN / CHART_MAX_SPAN 一致，这里导出给界面按钮用）
+_ZOOM_STEP_IN = 0.8
+_ZOOM_STEP_OUT = 1.25
+
+
+def _fmt_window(seconds: float) -> str:
+    """把窗口长度格式化成“7 分钟 / 1.5 分钟 / 45 秒”。"""
+    s = max(0.0, float(seconds))
+    if s < 60:
+        return f"{s:.0f} 秒"
+    m = s / 60.0
+    if abs(m - round(m)) < 0.05:
+        return f"{m:.0f} 分钟"
+    return f"{m:.1f} 分钟"
 
 
 class ChartWidget(QWidget):
+    """实时曲线：滑动时间窗口 + 轴缩放。
+
+    交互：滚轮缩放时间轴（以鼠标位置为锚点）、Ctrl+滚轮缩放数值轴、
+    左键拖动平移时间轴、双击复位；也可用卡片上的 ＋/－/⟲ 按钮。
+    """
+
+    view_changed = pyqtSignal()
+
+    # 绘图区边距（左、右、上、下）
+    ML, MR, MT, MB = 46, 14, 12, 24
+
     def __init__(self) -> None:
         super().__init__()
-        self.points: List[Any] = []
+        self._raw: List[Any] = []            # 原始点（时间戳单调递增）
+        self.points: List[Any] = []          # 当前可见窗口内的点（时间已平移到 0 起点）
         self.metric = "overview"   # overview | percent | power | cpu | cpu_power | mem
+        self._span = CHART_WINDOW_SECONDS    # 当前时间窗口长度（秒）
+        self._follow = True                  # 是否跟随最新数据（右边缘 = 最新点）
+        self._x_end: Optional[float] = None  # 非跟随时窗口右边缘的原始时间戳
+        self._y_range: Optional[Tuple[float, float]] = None       # 手动数值轴范围（None=自动）
+        self._view: Optional[Tuple[float, float, float, float, float]] = None  # (t_first, t_last, t_start, t_end, eff)
+        self._xmax = 30.0
+        self._drag: Optional[Tuple[float, float, float]] = None   # (按下 x, 当时窗口起点, 可见跨度)
         self.setMinimumHeight(210)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setToolTip("滚轮：缩放时间轴 · Ctrl+滚轮：缩放数值轴 · 拖动：平移 · 双击：复位")
 
+    # ---- 数据与视图 ----
     def set_data(self, points: List[Any], metric: str) -> None:
-        # 滑动窗口：只保留最近 CHART_WINDOW_SECONDS 秒并把时间平移到 0 起点
-        self.points = window_points(points, CHART_WINDOW_SECONDS)
+        metric = metric if metric in _METRICS else "overview"
+        if metric != self.metric:
+            self._y_range = None          # 切换指标后恢复自动数值轴
+        self.metric = metric
+        self._raw = list(points or [])
+        self._apply_view()
+
+    def set_metric(self, metric: str) -> None:
         self.metric = metric if metric in _METRICS else "overview"
+        self._y_range = None
+        self._apply_view()
+
+    def _rows(self) -> List[Tuple[float, Any]]:
+        rows: List[Tuple[float, Any]] = []
+        for row in self._raw:
+            try:
+                rows.append((float(row[0]), row))
+            except (TypeError, ValueError, IndexError):
+                continue
+        return rows
+
+    def _apply_view(self) -> None:
+        """按当前窗口长度 / 跟随状态 / 右边缘，裁剪出可见点并平移到 0 起点。"""
+        rows = self._rows()
+        if not rows:
+            self.points = []
+            self._view = None
+            self._xmax = 30.0
+            self.update()
+            return
+        t_first, t_last = rows[0][0], rows[-1][0]
+        t_start, t_end, eff = clamp_view(t_first, t_last, self._span, self._x_end, self._follow)
+        self._view = (t_first, t_last, t_start, t_end, eff)
+        self._xmax = max(eff, 30.0)
+        out: List[Any] = []
+        for t, row in rows:
+            if t < t_start - 1e-6 or t > t_end + 1e-6:
+                continue
+            r2 = list(row)
+            r2[0] = round(t - t_start, 2)
+            out.append(r2)
+        self.points = out
         self.update()
 
     def _series(self, idx: int) -> List[Tuple[float, float]]:
@@ -389,13 +465,169 @@ class ChartWidget(QWidget):
                 continue
         return pts
 
+    # ---- 缩放 / 平移 ----
+    def _frac_x(self, x: float) -> float:
+        pw = max(1, self.width() - self.ML - self.MR)
+        return min(1.0, max(0.0, (x - self.ML) / pw))
+
+    def _frac_y(self, y: float) -> float:
+        ph = max(1, self.height() - self.MT - self.MB)
+        return min(1.0, max(0.0, 1.0 - (y - self.MT) / ph))
+
+    def zoom_x(self, factor: float, anchor_frac: float = 1.0) -> None:
+        """缩放时间轴：anchor_frac=1 以右边缘为锚点（按钮），否则以鼠标位置为锚点。"""
+        if not self._view:
+            return
+        t_first, t_last = self._view[0], self._view[1]
+        self._span, self._follow, self._x_end = zoom_window(
+            self._span, factor, anchor_frac, t_first, t_last, self._follow, self._x_end)
+        self._apply_view()
+        self.view_changed.emit()
+
+    def _auto_y_range(self) -> Tuple[float, float]:
+        """当前指标在当前可见窗口内的自动数值轴范围 (y0, y1)。"""
+        if self.metric == "overview":
+            # 综合图：只基于「百分比类」指标（电量/CPU/内存）的实际范围，
+            # 功率/CPU功耗这类归一化曲线不参与，避免功率为 0 时把纵轴拖到负数。
+            pct_vals: List[float] = []
+            for key, idx, _lbl, _c in _OVERVIEW_SERIES:
+                if key not in ("power", "cpu_power"):
+                    pts = self._series(idx)
+                    if len(pts) >= 2:
+                        pct_vals.extend(v for _, v in pts)
+            if pct_vals:
+                v_min, v_max = min(pct_vals), max(pct_vals)
+            else:
+                v_min, v_max = 0.0, 100.0
+            span = v_max - v_min
+            if span < 1e-6:
+                span = 10.0          # 数据近乎水平时给一个默认幅度，让曲线居中
+            pad = span * 0.15
+            y0 = max(0.0, v_min - pad)
+            y1 = min(100.0, v_max + pad)
+            if y1 - y0 < 1e-6:
+                y0, y1 = 0.0, 100.0
+            return y0, y1
+        idx, _label, _unit, _color, is_pct = _METRICS[self.metric]
+        if is_pct:
+            return 0.0, 100.0
+        pts = self._series(idx)
+        top = max([v for _, v in pts], default=0.0) * 1.2 or 10.0
+        step = _nice_step(top / 4.0)
+        return 0.0, step * (int(top / step) + 1)
+
+    def zoom_y(self, factor: float, frac_b: float = 0.5) -> None:
+        """缩放数值轴：frac_b 为鼠标位置距底部的高度比例（0=底部, 1=顶部）。"""
+        auto = self._auto_y_range()
+        y0, y1 = self._y_range if self._y_range is not None else auto
+        span = (y1 - y0) * float(factor)
+        auto_span = max(1e-6, auto[1] - auto[0])
+        if span >= auto_span * 0.999:
+            self._y_range = None          # 缩小到自动范围即恢复自适应
+        else:
+            v = y0 + frac_b * (y1 - y0)
+            ny0 = v - frac_b * span
+            ny0 = max(auto[0], min(ny0, auto[1] - span))
+            self._y_range = (ny0, ny0 + span)
+        self.update()
+
+    def zoom_in(self) -> None:
+        self.zoom_x(_ZOOM_STEP_IN, 1.0)
+
+    def zoom_out(self) -> None:
+        self.zoom_x(_ZOOM_STEP_OUT, 1.0)
+
+    def reset_view(self) -> None:
+        """复位：时间窗口回到默认 7 分钟并跟随最新数据，数值轴恢复自动。"""
+        self._span = CHART_WINDOW_SECONDS
+        self._follow = True
+        self._x_end = None
+        self._y_range = None
+        self._apply_view()
+        self.view_changed.emit()
+
+    def visible_span(self) -> float:
+        return self._view[4] if self._view else 0.0
+
+    def _pan_to(self, new_start: float) -> None:
+        """把窗口起点平移到 new_start（原始时间戳），越界自动夹紧并恢复跟随。"""
+        if not self._view:
+            return
+        t_first, t_last, _, _, eff = self._view
+        if eff <= 0 or t_last - t_first <= eff:
+            return
+        new_start = min(max(new_start, t_first), t_last - eff)
+        new_end = new_start + eff
+        if new_end >= t_last - 1e-9:
+            self._follow, self._x_end = True, None
+        else:
+            self._follow, self._x_end = False, new_end
+        self._apply_view()
+        self.view_changed.emit()
+
+    # ---- 鼠标交互 ----
+    def wheelEvent(self, ev) -> None:
+        if not self._view:
+            ev.ignore()
+            return
+        dy = ev.angleDelta().y()
+        if not dy:
+            ev.ignore()
+            return
+        factor = _ZOOM_STEP_IN if dy > 0 else _ZOOM_STEP_OUT
+        mods = ev.modifiers()
+        pos = ev.position()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            self.zoom_y(factor, self._frac_y(pos.y()))
+        elif mods & Qt.KeyboardModifier.ShiftModifier:
+            t_start, eff = self._view[2], self._view[4]
+            self._pan_to(t_start - (0.15 if dy > 0 else -0.15) * eff)
+        else:
+            self.zoom_x(factor, self._frac_x(pos.x()))
+        ev.accept()
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self._view:
+            t_first, t_last, t_start, _t_end, eff = self._view
+            if eff > 0 and t_last - t_first > eff:
+                self._drag = (ev.position().x(), t_start, eff)
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                ev.accept()
+                return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev) -> None:
+        if self._drag and self._view:
+            x0, t_start0, eff = self._drag
+            pw = max(1, self.width() - self.ML - self.MR)
+            dt = -(ev.position().x() - x0) / pw * eff
+            self._pan_to(t_start0 + dt)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.reset_view()
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
+
     def paintEvent(self, _ev) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
         p.fillRect(self.rect(), QColor("#0b1426"))
 
-        ml, mr, mt, mb = 46, 14, 12, 24
+        ml, mr, mt, mb = self.ML, self.MR, self.MT, self.MB
         pw, ph = w - ml - mr, h - mt - mb
         if pw < 40 or ph < 40:
             p.end()
@@ -405,22 +637,49 @@ class ChartWidget(QWidget):
             self._paint_overview(p, ml, mt, pw, ph)
         else:
             self._paint_single(p, ml, mt, pw, ph)
+        self._draw_zoom_badge(p, ml, mt, pw)
         p.end()
+
+    # ---- 缩放状态角标 ----
+    def _draw_zoom_badge(self, p: QPainter, ml: int, mt: int, pw: int) -> None:
+        if not self._view:
+            return
+        eff = self._view[4]
+        zoomed = (self._y_range is not None
+                  or eff < CHART_WINDOW_SECONDS - 0.5
+                  or not self._follow)
+        if not zoomed:
+            return
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(10)
+        p.setFont(f)
+        p.setPen(QColor("#8fa6c8"))
+        parts = [f"窗口 {_fmt_window(eff)}"]
+        if self._y_range is not None:
+            parts.append("数值轴已缩放")
+        if not self._follow:
+            parts.append("已平移")
+        parts.append("双击复位")
+        p.drawText(QRectF(ml, mt + 2, pw - 6, 14),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                   " · ".join(parts))
 
     # ---- 单指标 ----
     def _paint_single(self, p: QPainter, ml: int, mt: int, pw: int, ph: int) -> None:
         idx, label, unit, color, is_pct = _METRICS[self.metric]
         pts = self._series(idx)
 
-        if is_pct:
+        if self._y_range is not None:
+            y0, y1 = self._y_range
+            step = _nice_step(max(1e-6, (y1 - y0) / 4.0))
+        elif is_pct:
             y0, y1, step = 0.0, 100.0, 20.0
         else:
             top = max([v for _, v in pts], default=0.0) * 1.2 or 10.0
             step = _nice_step(top / 4.0)
-            y1 = step * (int(top / step) + 1)
             y0 = 0.0
-        xmax = max([t for t, _ in pts], default=30.0)
-        xmax = max(xmax, 30.0)
+            y1 = step * (int(top / step) + 1)
+        xmax = max(self._xmax, 30.0)
         xstep = _nice_step(xmax / 5.0)
 
         f = QFont("Microsoft YaHei UI")
@@ -441,14 +700,11 @@ class ChartWidget(QWidget):
 
     # ---- 综合：多指标叠加（各自归一化到 0-100，纵轴自适应） ----
     def _paint_overview(self, p: QPainter, ml: int, mt: int, pw: int, ph: int) -> None:
-        xmax = 30.0
+        xmax = max(self._xmax, 30.0)
         any_pts = False
         for _, idx, _lbl, _c in _OVERVIEW_SERIES:
-            pts = self._series(idx)
-            if pts:
+            if self._series(idx):
                 any_pts = True
-                xmax = max(xmax, max(t for t, _ in pts))
-        xmax = max(xmax, 30.0)
         xstep = _nice_step(xmax / 5.0)
 
         if not any_pts:
@@ -477,27 +733,10 @@ class ChartWidget(QWidget):
             self._draw_empty(p, ml, mt, pw, ph)
             return
 
-        # 纵轴自适应：只基于「百分比类」指标（电量/CPU/内存）的实际范围，
-        # 功率/CPU功耗这类归一化曲线不参与，避免功率为 0 时把纵轴拖到负数。
-        pct_vals: List[float] = []
-        for key, idx, lbl, color in _OVERVIEW_SERIES:
-            if key not in ("power", "cpu_power"):
-                pts = self._series(idx)
-                if len(pts) >= 2:
-                    pct_vals.extend(v for _, v in pts)
-        if pct_vals:
-            v_min = min(pct_vals)
-            v_max = max(pct_vals)
-        else:
-            v_min, v_max = 0.0, 100.0
-        span = v_max - v_min
-        if span < 1e-6:
-            span = 10.0          # 数据近乎水平时给一个默认幅度，让曲线居中
-        pad = span * 0.15
-        y0 = max(0.0, v_min - pad)
-        y1 = min(100.0, v_max + pad)
-        if y1 - y0 < 1e-6:
-            y0, y1 = 0.0, 100.0
+        # 纵轴范围：自动（基于百分比类指标）或手动缩放后的范围
+        y0, y1 = self._auto_y_range()
+        if self._y_range is not None:
+            y0, y1 = self._y_range
 
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(10)
@@ -1080,13 +1319,45 @@ class MainWindow(QMainWindow):
             head.addWidget(b)
         self._tab_btns["overview"].setChecked(True)
         head.addStretch(1)
-        self.lbl_chart_latest = _lbl("", "muted")
-        head.addWidget(self.lbl_chart_latest)
         v.addLayout(head)
 
+        # 第二行：轴缩放控件 + 当前窗口长度 + 最新值（独立一行，避免挤在 tab 行被截断）
+        row2 = QHBoxLayout()
+        row2.setSpacing(4)
+        # 轴缩放按钮：＋ 放大时间轴 / － 缩小 / ⟲ 复位（也可滚轮、Ctrl+滚轮、拖动、双击）
+        self.btn_zoom_in = QPushButton("＋")
+        self.btn_zoom_out = QPushButton("－")
+        self.btn_zoom_reset = QPushButton("⟲")
+        for b, tip in (
+            (self.btn_zoom_in, "放大时间轴（滚轮上滚）"),
+            (self.btn_zoom_out, "缩小时间轴（滚轮下滚）"),
+            (self.btn_zoom_reset, "复位缩放（双击曲线）"),
+        ):
+            b.setProperty("kind", "flat")
+            b.setFixedWidth(30)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            row2.addWidget(b)
+        self.btn_zoom_in.clicked.connect(lambda _=False: self.chart.zoom_in())
+        self.btn_zoom_out.clicked.connect(lambda _=False: self.chart.zoom_out())
+        self.btn_zoom_reset.clicked.connect(lambda _=False: self.chart.reset_view())
+        self.lbl_chart_win = _lbl("", "muted")
+        self.lbl_chart_win.setToolTip("当前时间窗口长度；滚轮缩放时间轴 · Ctrl+滚轮缩放数值轴 · 拖动平移 · 双击复位")
+        row2.addWidget(self.lbl_chart_win)
+        row2.addStretch(1)
+        self.lbl_chart_latest = _lbl("", "muted")
+        row2.addWidget(self.lbl_chart_latest)
+        v.addLayout(row2)
+
         self.chart = ChartWidget()
+        self.chart.view_changed.connect(self._update_chart_win_label)
         v.addWidget(self.chart, 1)
+        self._update_chart_win_label()
         return card
+
+    def _update_chart_win_label(self) -> None:
+        span = self.chart.visible_span()
+        self.lbl_chart_win.setText(f"窗口 {_fmt_window(span)}" if span > 0 else "")
 
     def _build_log_card(self) -> QFrame:
         card, v = self._card("测试日志")
@@ -1216,8 +1487,7 @@ class MainWindow(QMainWindow):
         self._metric = metric
         for key, b in self._tab_btns.items():
             b.setChecked(key == metric)
-        self.chart.metric = metric
-        self.chart.update()
+        self.chart.set_metric(metric)
 
     def _on_start(self) -> None:
         seg_minutes = {k: float(sp.value()) for k, sp in self._seg_spins.items()}
@@ -1250,6 +1520,7 @@ class MainWindow(QMainWindow):
         self.txt_log.clear()
         self._log_index = 0
         self._last_status = "idle"
+        self.chart.reset_view()
         self._tick()
 
     def _on_clear_log(self) -> None:
@@ -1426,6 +1697,7 @@ class MainWindow(QMainWindow):
 
         # 图表
         self.chart.set_data(pts, self._metric)
+        self._update_chart_win_label()
         val = None
         if pts:
             row = pts[-1]

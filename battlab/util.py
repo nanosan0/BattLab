@@ -80,3 +80,56 @@ def window_points(points: Sequence[Any], window: float) -> List[Any]:
         r2[0] = round(t - t_lo, 2)
         out.append(r2)
     return out
+
+
+# 实时曲线时间轴缩放范围（秒）
+CHART_MIN_SPAN = 20.0
+CHART_MAX_SPAN = 3600.0
+
+
+def clamp_view(t_first: float, t_last: float, span: float,
+               x_end: Optional[float] = None, follow: bool = True) -> tuple:
+    """计算可见时间窗口：返回 (t_start, t_end, eff_span)。
+
+    ``span`` 是希望的窗口长度（秒），``follow=True`` 时右边缘跟随最新点；
+    否则右边缘为 ``x_end``（会夹在 [t_first, t_last] 内）。``eff_span`` 是实际
+    可见跨度 = min(span, 数据总跨度)，数据不足一个窗口时自动缩小到全部数据。
+    """
+    total = max(0.0, float(t_last) - float(t_first))
+    span = max(1e-6, float(span))
+    eff = min(span, total) if total > 0 else span
+    if follow or x_end is None:
+        t_end = float(t_last)
+    else:
+        t_end = min(max(float(x_end), float(t_first)), float(t_last))
+    t_start = t_end - eff
+    if t_start < t_first:
+        t_start = float(t_first)
+        t_end = min(float(t_last), t_start + eff)
+    return t_start, t_end, eff
+
+
+def zoom_window(span: float, factor: float, anchor_frac: float,
+                t_first: float, t_last: float, follow: bool,
+                x_end: Optional[float]) -> tuple:
+    """以 ``anchor_frac``（0=窗口左边缘，1=右边缘）为锚点缩放时间轴。
+
+    返回 ``(new_span, new_follow, new_x_end)``：新窗口长度、是否跟随最新点、
+    非跟随时的新右边缘。窗口长度限制在 [CHART_MIN_SPAN, CHART_MAX_SPAN] 且
+    不超过数据总跨度；右边缘到达最新点时自动恢复跟随。
+    """
+    t_start, t_end, eff = clamp_view(t_first, t_last, span, x_end, follow)
+    total = max(0.0, float(t_last) - float(t_first))
+    if eff <= 0 or total <= 0:
+        return float(span), follow, x_end
+    anchor_frac = min(1.0, max(0.0, float(anchor_frac)))
+    anchor_t = t_start + anchor_frac * eff
+    lo = min(CHART_MIN_SPAN, total)
+    hi = min(CHART_MAX_SPAN, total)
+    new_eff = min(hi, max(lo, eff * float(factor)))
+    new_start = anchor_t - anchor_frac * new_eff
+    new_start = min(max(new_start, float(t_first)), max(float(t_first), float(t_last) - new_eff))
+    new_end = new_start + new_eff
+    if new_end >= float(t_last) - 1e-9:
+        return new_eff, True, None
+    return new_eff, False, new_end

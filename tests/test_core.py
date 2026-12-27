@@ -18,7 +18,7 @@ from battlab.providers import VirtualBattery, create_provider
 from battlab.readings import Reading, read_csv, write_csv
 from battlab.report import line_chart, render_report, _nice_bounds
 from battlab.stress import LoadGenerator
-from battlab.util import fmt_duration, fmt_hm, fmt_hours, window_points
+from battlab.util import fmt_duration, fmt_hm, fmt_hours, window_points, clamp_view, zoom_window
 
 
 class TestMath(unittest.TestCase):
@@ -375,6 +375,61 @@ class TestWindowPoints(unittest.TestCase):
         self.assertEqual(window_points([], 420.0), [])
         self.assertEqual(window_points([[None, 1], ["x", 2]], 420.0), [])
         self.assertEqual(len(window_points([[0.0, 1], [1.0, 2]], 420.0)), 2)
+
+
+class TestChartZoom(unittest.TestCase):
+    """实时曲线轴缩放：窗口裁剪 + 锚点缩放 + 上下限。"""
+
+    def test_clamp_view_follow(self):
+        s, e, eff = clamp_view(0.0, 1000.0, 420.0)
+        self.assertEqual((s, e, eff), (580.0, 1000.0, 420.0))
+
+    def test_clamp_view_short_data(self):
+        # 数据不足一个窗口时显示全部
+        s, e, eff = clamp_view(0.0, 60.0, 420.0)
+        self.assertEqual((s, e, eff), (0.0, 60.0, 60.0))
+
+    def test_clamp_view_x_end_and_clamp(self):
+        self.assertEqual(clamp_view(0.0, 1000.0, 200.0, x_end=500.0, follow=False),
+                         (300.0, 500.0, 200.0))
+        # 右边缘太靠左 → 夹紧到数据起点
+        self.assertEqual(clamp_view(0.0, 1000.0, 200.0, x_end=50.0, follow=False),
+                         (0.0, 200.0, 200.0))
+
+    def test_zoom_in_anchor_right_keeps_following(self):
+        span, follow, x_end = zoom_window(420.0, 0.8, 1.0, 0.0, 1000.0, True, None)
+        self.assertAlmostEqual(span, 336.0)
+        self.assertTrue(follow)
+        self.assertIsNone(x_end)
+
+    def test_zoom_in_anchor_left_stops_following(self):
+        # 以左边缘（580s）为锚点放大：锚点不动，右边缘变为 916s，不再跟随
+        span, follow, x_end = zoom_window(420.0, 0.8, 0.0, 0.0, 1000.0, True, None)
+        self.assertAlmostEqual(span, 336.0)
+        self.assertFalse(follow)
+        self.assertAlmostEqual(x_end, 916.0)
+
+    def test_zoom_limits(self):
+        span, follow, x_end = 420.0, True, None
+        for _ in range(60):
+            span, follow, x_end = zoom_window(span, 0.8, 1.0, 0.0, 1000.0, follow, x_end)
+        self.assertAlmostEqual(span, 20.0)       # 最小 20 秒
+        for _ in range(60):
+            span, follow, x_end = zoom_window(span, 1.25, 1.0, 0.0, 1000.0, follow, x_end)
+        self.assertAlmostEqual(span, 1000.0)     # 最多显示全部数据
+        self.assertTrue(follow)
+
+    def test_zoom_in_short_data(self):
+        # 只有 60s 数据、默认窗口 420s：仍可放大到 48s
+        span, follow, x_end = zoom_window(420.0, 0.8, 1.0, 0.0, 60.0, True, None)
+        self.assertAlmostEqual(span, 48.0)
+        self.assertTrue(follow)
+
+    def test_zoom_out_restores_follow_at_right_edge(self):
+        # 从 336s 放大回 420s，右边缘回到最新点 → 恢复跟随
+        span, follow, x_end = zoom_window(336.0, 1.25, 1.0, 0.0, 1000.0, True, None)
+        self.assertAlmostEqual(span, 420.0)
+        self.assertTrue(follow)
 
 
 if __name__ == "__main__":
