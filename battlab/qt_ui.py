@@ -530,6 +530,7 @@ class ChartWidget(QWidget):
             ny0 = max(auto[0], min(ny0, auto[1] - span))
             self._y_range = (ny0, ny0 + span)
         self.update()
+        self.view_changed.emit()
 
     def zoom_in(self) -> None:
         self.zoom_x(_ZOOM_STEP_IN, 1.0)
@@ -548,6 +549,42 @@ class ChartWidget(QWidget):
 
     def visible_span(self) -> float:
         return self._view[4] if self._view else 0.0
+
+    def span_setting(self) -> float:
+        """当前设置的时间窗口长度（秒，未按数据跨度收缩）。"""
+        return self._span
+
+    def set_span(self, span: float) -> None:
+        """设置时间窗口长度（秒），并恢复跟随最新数据（对应「时间窗口」下拉框）。"""
+        span = min(CHART_MAX_SPAN, max(CHART_MIN_SPAN, float(span)))
+        self._span = span
+        self._follow = True
+        self._x_end = None
+        self._apply_view()
+        self.view_changed.emit()
+
+    def y_zoom_factor(self) -> float:
+        """当前数值轴相对自动范围的放大倍数（1.0 = 自动）。"""
+        auto = self._auto_y_range()
+        a_span = max(1e-6, auto[1] - auto[0])
+        if self._y_range is None:
+            return 1.0
+        return a_span / max(1e-6, self._y_range[1] - self._y_range[0])
+
+    def set_y_zoom(self, factor: float) -> None:
+        """按倍数放大数值轴（<=1 恢复自动）；以自动范围中心为锚点（对应「数值轴」下拉框）。"""
+        auto = self._auto_y_range()
+        a_span = max(1e-6, auto[1] - auto[0])
+        if factor <= 1.0:
+            self._y_range = None
+        else:
+            span = a_span / float(factor)
+            half = span / 2.0
+            c = (auto[0] + auto[1]) / 2.0
+            c = min(max(c, auto[0] + half), auto[1] - half)
+            self._y_range = (c - half, c + half)
+        self.update()
+        self.view_changed.emit()
 
     def _pan_to(self, new_start: float) -> None:
         """把窗口起点平移到 new_start（原始时间戳），越界自动夹紧并恢复跟随。"""
@@ -1321,9 +1358,19 @@ class MainWindow(QMainWindow):
         head.addStretch(1)
         v.addLayout(head)
 
-        # 第二行：轴缩放控件 + 当前窗口长度 + 最新值（独立一行，避免挤在 tab 行被截断）
+        # 第二行：轴缩放控件（时间窗口 / 数值轴下拉框 + ＋－⟲ 按钮）+ 最新值
+        # 独立一行，避免挤在 tab 行被截断
         row2 = QHBoxLayout()
         row2.setSpacing(4)
+        row2.addWidget(_lbl("时间窗口", "muted"))
+        self.cb_chart_win = QComboBox()
+        for label, secs in (("1 分钟", 60), ("3 分钟", 180), ("7 分钟", 420),
+                            ("15 分钟", 900), ("30 分钟", 1800), ("60 分钟", 3600)):
+            self.cb_chart_win.addItem(label, float(secs))
+        self.cb_chart_win.addItem("自定义", -1.0)
+        self.cb_chart_win.setToolTip("实时曲线显示的时间范围（也可在图上滚轮缩放）")
+        self.cb_chart_win.activated.connect(self._on_chart_win_changed)
+        row2.addWidget(self.cb_chart_win)
         # 轴缩放按钮：＋ 放大时间轴 / － 缩小 / ⟲ 复位（也可滚轮、Ctrl+滚轮、拖动、双击）
         self.btn_zoom_in = QPushButton("＋")
         self.btn_zoom_out = QPushButton("－")
@@ -1341,8 +1388,17 @@ class MainWindow(QMainWindow):
         self.btn_zoom_in.clicked.connect(lambda _=False: self.chart.zoom_in())
         self.btn_zoom_out.clicked.connect(lambda _=False: self.chart.zoom_out())
         self.btn_zoom_reset.clicked.connect(lambda _=False: self.chart.reset_view())
+        row2.addSpacing(6)
+        row2.addWidget(_lbl("数值轴", "muted"))
+        self.cb_chart_y = QComboBox()
+        for label, k in (("自动", 1.0), ("放大 2×", 2.0), ("放大 4×", 4.0), ("放大 8×", 8.0)):
+            self.cb_chart_y.addItem(label, float(k))
+        self.cb_chart_y.addItem("自定义", -1.0)
+        self.cb_chart_y.setToolTip("纵轴显示范围（也可在图上 Ctrl+滚轮 缩放）")
+        self.cb_chart_y.activated.connect(self._on_chart_y_changed)
+        row2.addWidget(self.cb_chart_y)
         self.lbl_chart_win = _lbl("", "muted")
-        self.lbl_chart_win.setToolTip("当前时间窗口长度；滚轮缩放时间轴 · Ctrl+滚轮缩放数值轴 · 拖动平移 · 双击复位")
+        self.lbl_chart_win.setToolTip("实际显示的时间范围；滚轮缩放时间轴 · Ctrl+滚轮缩放数值轴 · 拖动平移 · 双击复位")
         row2.addWidget(self.lbl_chart_win)
         row2.addStretch(1)
         self.lbl_chart_latest = _lbl("", "muted")
@@ -1355,9 +1411,40 @@ class MainWindow(QMainWindow):
         self._update_chart_win_label()
         return card
 
+    def _on_chart_win_changed(self, idx: int) -> None:
+        secs = self.cb_chart_win.itemData(idx)
+        if secs and secs > 0:
+            self.chart.set_span(float(secs))
+
+    def _on_chart_y_changed(self, idx: int) -> None:
+        k = self.cb_chart_y.itemData(idx)
+        if k and k > 0:
+            self.chart.set_y_zoom(float(k))
+
     def _update_chart_win_label(self) -> None:
         span = self.chart.visible_span()
         self.lbl_chart_win.setText(f"窗口 {_fmt_window(span)}" if span > 0 else "")
+        # 同步两个下拉框（不触发 activated 信号）：匹配预设则选中，否则显示「自定义」
+        self.cb_chart_win.blockSignals(True)
+        setting = self.chart.span_setting()
+        idx = -1
+        for i in range(self.cb_chart_win.count()):
+            data = self.cb_chart_win.itemData(i)
+            if data and data > 0 and abs(data - setting) / data < 0.01:
+                idx = i
+                break
+        self.cb_chart_win.setCurrentIndex(idx if idx >= 0 else self.cb_chart_win.count() - 1)
+        self.cb_chart_win.blockSignals(False)
+        self.cb_chart_y.blockSignals(True)
+        k = self.chart.y_zoom_factor()
+        yidx = -1
+        for i in range(self.cb_chart_y.count()):
+            data = self.cb_chart_y.itemData(i)
+            if data and data > 0 and abs(data - k) / data < 0.05:
+                yidx = i
+                break
+        self.cb_chart_y.setCurrentIndex(yidx if yidx >= 0 else self.cb_chart_y.count() - 1)
+        self.cb_chart_y.blockSignals(False)
 
     def _build_log_card(self) -> QFrame:
         card, v = self._card("测试日志")
