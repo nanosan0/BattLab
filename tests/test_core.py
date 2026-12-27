@@ -18,7 +18,7 @@ from battlab.providers import VirtualBattery, create_provider
 from battlab.readings import Reading, read_csv, write_csv
 from battlab.report import line_chart, render_report, _nice_bounds
 from battlab.stress import LoadGenerator
-from battlab.util import fmt_duration, fmt_hm, fmt_hours, window_points, clamp_view, zoom_window
+from battlab.util import fmt_duration, fmt_hm, fmt_hours, window_points, clamp_view, zoom_window, fit_range
 
 
 class TestMath(unittest.TestCase):
@@ -430,6 +430,30 @@ class TestChartZoom(unittest.TestCase):
         span, follow, x_end = zoom_window(336.0, 1.25, 1.0, 0.0, 1000.0, True, None)
         self.assertAlmostEqual(span, 420.0)
         self.assertTrue(follow)
+
+
+class TestFitRange(unittest.TestCase):
+    """综合图纵轴范围：必须覆盖归一化后的瓦特曲线，避免红线被裁到图外。"""
+
+    def test_empty(self):
+        self.assertEqual(fit_range([]), (0.0, 100.0))
+
+    def test_watt_curve_not_clipped(self):
+        # 无电池数据时：CPU 10..35、内存 39、CPU功耗 归一化峰值约 87
+        y0, y1 = fit_range([10, 35, 39, 87])
+        self.assertLessEqual(y0, 10)
+        self.assertGreaterEqual(y1, 87)      # 曲线峰值落在轴范围内
+
+    def test_clamped_to_bounds(self):
+        y0, y1 = fit_range([95, 100])
+        self.assertGreaterEqual(y0, 0.0)
+        self.assertLessEqual(y1, 100.0)
+        self.assertGreaterEqual(y1, 95.0)
+
+    def test_flat_data_centered(self):
+        y0, y1 = fit_range([39, 39, 39])
+        self.assertLess(y0, 39.0)
+        self.assertGreater(y1, 39.0)
 
 
 if __name__ == "__main__":

@@ -133,3 +133,30 @@ def zoom_window(span: float, factor: float, anchor_frac: float,
     if new_end >= float(t_last) - 1e-9:
         return new_eff, True, None
     return new_eff, False, new_end
+
+
+def fit_range(values, lo: float = 0.0, hi: float = 100.0,
+              pad_frac: float = 0.15, min_span: float = 10.0) -> tuple:
+    """根据数据值列表计算纵轴范围 ``(y0, y1)``：上下各留 ``pad_frac`` 余量并夹在 [lo, hi]。
+
+    综合图的纵轴用：传入「所有曲线在 0-100 归一化空间里的值」（含按最大值归一化后的
+    功率 / CPU功耗 曲线），保证所有曲线都落在轴范围内，不会被裁到图外。
+    """
+    vals = []
+    for v in values or []:
+        try:
+            vals.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    if not vals:
+        return lo, hi
+    v_min, v_max = min(vals), max(vals)
+    span = v_max - v_min
+    if span < 1e-6:
+        span = min_span           # 数据近乎水平时给一个默认幅度，让曲线居中
+    pad = span * pad_frac
+    y0 = max(lo, v_min - pad)
+    y1 = min(hi, v_max + pad)
+    if y1 - y0 < 1e-6:
+        return lo, hi
+    return y0, y1

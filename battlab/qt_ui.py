@@ -33,7 +33,7 @@ from .gui import GuiApi, _res_path
 from .real import REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, probe_real
 from .real_web import DEFAULT_HOME_URL, DEFAULT_VIDEO_URL
 from .scenario import DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, SIM_PROFILE, real_scenario_brief, scenario_brief
-from .util import CHART_MAX_SPAN, CHART_MIN_SPAN, clamp_view, window_points, zoom_window
+from .util import CHART_MAX_SPAN, CHART_MIN_SPAN, clamp_view, fit_range, window_points, zoom_window
 
 # --------------------------------------------------------------------------
 # 配色
@@ -484,30 +484,39 @@ class ChartWidget(QWidget):
         self._apply_view()
         self.view_changed.emit()
 
+    def _overview_norms(self) -> Dict[str, float]:
+        """综合图瓦特类指标（功率 / CPU功耗）各自的归一化基准。
+
+        取可见窗口内最大值的 1.15 倍：归一化后曲线峰值约在 87（而不是顶到 100），
+        顶部留一点余量，避免曲线贴在图框上边缘或超出后被裁掉。
+        """
+        norms: Dict[str, float] = {}
+        for key, idx, _lbl, _c in _OVERVIEW_SERIES:
+            if key in ("power", "cpu_power"):
+                pts = self._series(idx)
+                mx = max((v for _, v in pts), default=1.0)
+                norms[key] = max(1.0, mx) * 1.15
+        return norms
+
     def _auto_y_range(self) -> Tuple[float, float]:
         """当前指标在当前可见窗口内的自动数值轴范围 (y0, y1)。"""
         if self.metric == "overview":
-            # 综合图：只基于「百分比类」指标（电量/CPU/内存）的实际范围，
-            # 功率/CPU功耗这类归一化曲线不参与，避免功率为 0 时把纵轴拖到负数。
-            pct_vals: List[float] = []
+            # 综合图所有曲线都画在 0-100 归一化空间：百分比类直接取值，
+            # 功率 / CPU功耗 按各自可见最大值归一化到 0-100。
+            # 纵轴必须覆盖「全部曲线」的实际范围（含归一化后的瓦特曲线），
+            # 否则 y1 < 100 时功率 / CPU功耗 曲线会被裁到图外（表现为红线消失）。
+            norms = self._overview_norms()
+            vals: List[float] = []
             for key, idx, _lbl, _c in _OVERVIEW_SERIES:
-                if key not in ("power", "cpu_power"):
-                    pts = self._series(idx)
-                    if len(pts) >= 2:
-                        pct_vals.extend(v for _, v in pts)
-            if pct_vals:
-                v_min, v_max = min(pct_vals), max(pct_vals)
-            else:
-                v_min, v_max = 0.0, 100.0
-            span = v_max - v_min
-            if span < 1e-6:
-                span = 10.0          # 数据近乎水平时给一个默认幅度，让曲线居中
-            pad = span * 0.15
-            y0 = max(0.0, v_min - pad)
-            y1 = min(100.0, v_max + pad)
-            if y1 - y0 < 1e-6:
-                y0, y1 = 0.0, 100.0
-            return y0, y1
+                pts = self._series(idx)
+                if len(pts) < 2:
+                    continue
+                if key in norms:
+                    norm = norms[key]
+                    vals.extend(v / norm * 100.0 for _, v in pts)
+                else:
+                    vals.extend(v for _, v in pts)
+            return fit_range(vals) if vals else (0.0, 100.0)
         idx, _label, _unit, _color, is_pct = _METRICS[self.metric]
         if is_pct:
             return 0.0, 100.0
@@ -748,13 +757,8 @@ class ChartWidget(QWidget):
             self._draw_empty(p, ml, mt, pw, ph)
             return
 
-        # 归一化：percent/cpu/mem 直接用 0-100；power / cpu_power 各自归一化到历史最大值的百分比
-        norms: Dict[str, float] = {}
-        for key, idx, _lbl, _c in _OVERVIEW_SERIES:
-            if key in ("power", "cpu_power"):
-                pts = self._series(idx)
-                mx = max((v for _, v in pts), default=1.0)
-                norms[key] = max(1.0, mx)
+        # 归一化：percent/cpu/mem 直接用 0-100；power / cpu_power 各自归一化到可见窗口内最大值的百分比
+        norms = self._overview_norms()
 
         # 先算出每条曲线的归一化坐标（0-100 空间）
         series_norm: List[Tuple[str, List[Tuple[float, float]], QColor]] = []
