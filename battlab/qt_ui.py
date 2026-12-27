@@ -15,14 +15,14 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -377,6 +377,20 @@ def _fmt_window(seconds: float) -> str:
     if abs(m - round(m)) < 0.05:
         return f"{m:.0f} 分钟"
     return f"{m:.1f} 分钟"
+
+
+class _AutoScrollArea(QScrollArea):
+    """纵向滚动区：sizeHint 取内部控件的自然高度，父布局在空间足够时按内容给足高度；
+    空间不足时（小屏 / 矮窗口）可被压缩并出现滚动条，而不是把子控件压扁、文字重叠。"""
+
+    def sizeHint(self) -> QSize:
+        w = self.widget()
+        if w is not None:
+            return w.sizeHint()
+        return super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(160, 100)
 
 
 class ChartWidget(QWidget):
@@ -1121,7 +1135,26 @@ class MainWindow(QMainWindow):
                 pass
 
     def _build_control_card(self) -> QFrame:
-        card, v = self._card("测试控制")
+        card, card_v = self._card("测试控制")
+        card_v.setContentsMargins(14, 10, 14, 10)
+        card_v.setSpacing(6)
+        # 内容放进滚动区：窗口较矮（如 1366×768 / 小屏缩放）时左侧参数面板可滚动，
+        # 不会因为垂直空间不足把控件压扁、文字重叠（滚动条仅内容超出时出现）
+        scroll = _AutoScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        card_v.addWidget(scroll, 1)
+
+        inner = QWidget()
+        inner.setObjectName("ctrlInner")
+        inner.setStyleSheet("QWidget#ctrlInner { background: transparent; }")
+        scroll.setWidget(inner)
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(0, 0, 4, 0)
+        v.setSpacing(5)
 
         v.addWidget(_lbl("测试场景", "field"))
         self.cb_profile = QComboBox()
@@ -1133,17 +1166,31 @@ class MainWindow(QMainWindow):
         self.lbl_desc.setWordWrap(True)
         v.addWidget(self.lbl_desc)
 
-        # 自定义浏览网址与视频地址
-        v.addWidget(_lbl("浏览网址（网页场景）", "field"))
+        # 自定义浏览网址与视频地址（标签与输入框同行，节省纵向空间）
+        row_web = QHBoxLayout()
+        row_web.setSpacing(6)
+        lb_web = _lbl("浏览网址", "field")
+        lb_web.setFixedWidth(56)
+        lb_web.setToolTip("网页浏览场景打开的网址")
+        row_web.addWidget(lb_web)
         self.ed_web_url = QLineEdit()
         self.ed_web_url.setText(DEFAULT_HOME_URL)
         self.ed_web_url.setPlaceholderText("例如 https://www.bilibili.com/")
-        v.addWidget(self.ed_web_url)
-        v.addWidget(_lbl("视频地址（视频场景）", "field"))
+        self.ed_web_url.setToolTip("网页浏览场景打开的网址")
+        row_web.addWidget(self.ed_web_url, 1)
+        v.addLayout(row_web)
+        row_video = QHBoxLayout()
+        row_video.setSpacing(6)
+        lb_video = _lbl("视频地址", "field")
+        lb_video.setFixedWidth(56)
+        lb_video.setToolTip("视频播放场景打开的视频页地址")
+        row_video.addWidget(lb_video)
         self.ed_video_url = QLineEdit()
         self.ed_video_url.setText(DEFAULT_VIDEO_URL)
         self.ed_video_url.setPlaceholderText("例如 https://www.bilibili.com/video/BV...")
-        v.addWidget(self.ed_video_url)
+        self.ed_video_url.setToolTip("视频播放场景打开的视频页地址")
+        row_video.addWidget(self.ed_video_url, 1)
+        v.addLayout(row_video)
 
         # 各模块运行时间（分钟）
         v.addWidget(_lbl("各模块运行时间（分钟）", "field"))
