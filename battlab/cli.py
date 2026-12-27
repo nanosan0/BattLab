@@ -28,7 +28,8 @@ from .real import (
     REAL_INFO, REAL_LABEL, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, make_real_load,
 )
 from .scenario import (
-    DEFAULT_ROUND_MINUTES, SIM_LABEL, SIM_PROFILE, RealScenarioLoad, ScenarioLoad, ScenarioTracker,
+    DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES_MAP, SIM_LABEL, SIM_PROFILE,
+    RealScenarioLoad, ScenarioLoad, ScenarioTracker,
     real_scenario_brief, real_segment_line, scenario_brief, segment_line,
 )
 from .monitor import (
@@ -307,6 +308,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     tracked = sim or real_mixed
     real_clock = (real_mixed or real_single)      # 真实负载按真实墙钟计时
     low_batt_stop = bool(getattr(args, "low_batt_stop", True))
+    keep_awake = bool(getattr(args, "keep_awake", True))
     rm = getattr(args, "sim_minutes", None)
     real_kind: Optional[str] = None
     web_url = getattr(args, "web_url", None)
@@ -317,10 +319,17 @@ def cmd_test(args: argparse.Namespace) -> int:
         load: Any = ScenarioLoad(float(rm) if rm else DEFAULT_ROUND_MINUTES)
     elif real_mixed:
         label = REAL_LABEL
-        load = RealScenarioLoad(
-            float(rm) if rm else DEFAULT_ROUND_MINUTES,
-            web_url=web_url or None, video_url=video_url or None,
-        )
+        if rm:
+            load = RealScenarioLoad(
+                float(rm),
+                web_url=web_url or None, video_url=video_url or None,
+            )
+        else:
+            load = RealScenarioLoad(
+                DEFAULT_ROUND_MINUTES,
+                web_url=web_url or None, video_url=video_url or None,
+                minutes_map=dict(DEFAULT_SEGMENT_MINUTES_MAP),
+            )
     elif real_single:
         real_kind = REAL_SINGLE_PROFILES[profile]
         label = REAL_PROFILES[profile]["label"]
@@ -358,7 +367,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     elif real_mixed:
         default_name = "混合日常场景真实负载续航测试"
         gfx_meta = {"gfx": "real",
-                    "gfx_desc": f"随场景切换（{real_scenario_brief(load.round_minutes)}）"}
+                    "gfx_desc": f"随场景切换（{real_scenario_brief(load.round_minutes, load.minutes_map)}）"}
     elif real_single:
         default_name = f"{label}续航测试"
         gfx_meta = {"gfx": "real", "gfx_desc": REAL_INFO[real_kind]["desc"]}
@@ -371,6 +380,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         "profile_label": label,
         "mode": mode,
         "low_batt_stop": low_batt_stop,
+        "keep_awake": keep_awake,
         "note": args.note or "",
         "interval": args.interval,
         "started_at": started,
@@ -407,7 +417,8 @@ def cmd_test(args: argparse.Namespace) -> int:
         meta["sim"] = {
             "mode": "real",
             "round_minutes": load.round_minutes,
-            "brief": real_scenario_brief(load.round_minutes),
+            "brief": real_scenario_brief(load.round_minutes, load.minutes_map),
+            "seg_minutes": dict(load.minutes_map or {}),
             "schedule": [
                 {"key": s["key"], "label": s["label"], "minutes": s["minutes"],
                  "real": s["real"], "real_label": REAL_INFO.get(str(s["real"]), {}).get("label", ""),
@@ -429,13 +440,17 @@ def cmd_test(args: argparse.Namespace) -> int:
         print(f"  场景轮换   {scenario_brief(load.round_minutes)}")
     elif real_mixed:
         print(f"  负载档位   {label} — 按轮次切换真实应用负载")
-        print(f"  场景轮换   {real_scenario_brief(load.round_minutes)}")
+        print(f"  场景轮换   {real_scenario_brief(load.round_minutes, load.minutes_map)}")
     elif real_single:
         print(f"  真实负载   {label} — {REAL_INFO[real_kind]['desc']}")
     else:
         print(f"  负载档位   {label} — {PROFILES.get(profile, {}).get('desc', '自定义负载')}")
         print(f"  图形负载   {load.gfx_desc}")
     print(f"  采样间隔   {args.interval} 秒")
+    if keep_awake:
+        print("  电源保持   测试期间阻止系统睡眠和黑屏（--no-keep-awake 可关闭）")
+    else:
+        print("  电源保持   已关闭阻止睡眠 / 黑屏（系统可能自动睡眠或熄屏）")
     if low_batt_stop:
         print(f"  停止条件   电量 ≤ {args.stop_at}%  或  {args.max_hours} 小时")
     else:
@@ -470,7 +485,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     last_active = False
 
     try:
-        with KeepAwake():
+        with KeepAwake(enabled=keep_awake, prevent_display=True):
             load.start()
             if tracked:
                 meta["gfx_active"] = bool(load.gfx_active)
@@ -790,6 +805,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="电量降到该百分比时停止（默认 5；加 --no-low-batt-stop 时忽略）")
     p.add_argument("--no-low-batt-stop", dest="low_batt_stop", action="store_false",
                    help="关闭低电量自动停止：忽略 --stop-at，持续到手动停止 / 电量耗尽（0%%）/ 最长时长")
+    p.add_argument("--no-keep-awake", dest="keep_awake", action="store_false", default=True,
+                   help="测试期间不阻止系统睡眠和黑屏（默认阻止睡眠与黑屏）")
     p.add_argument("--max-hours", type=float, default=12.0, help="最长测试时长，小时（默认 12）")
     p.add_argument("--min-start", type=float, default=0.0, help="要求的最低起始电量（默认 0，即不限制）")
     p.add_argument("--threads", type=int, default=None, help="自定义负载线程数（覆盖档位默认值）")

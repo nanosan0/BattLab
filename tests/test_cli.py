@@ -116,6 +116,18 @@ class TestTestFlow(unittest.TestCase):
             html = (d / "report.html").read_text(encoding="utf-8")
             self.assertIn("未启用低电量自动停止", html)
 
+    def test_no_keep_awake_flag(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                                  "--no-keep-awake", "--out", tmp])
+            self.assertEqual(code, 0, out)
+            self.assertIn("已关闭阻止睡眠 / 黑屏", out)
+            d = sorted(Path(tmp).iterdir())[0]
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            self.assertIs(meta["keep_awake"], False)
+
     def test_rejects_when_ac_online(self):
         fake = FakeProvider(ac=True)
         with tempfile.TemporaryDirectory() as tmp:

@@ -115,20 +115,34 @@ def host_summary() -> Dict[str, Any]:
 # 系统辅助
 # --------------------------------------------------------------------------
 class KeepAwake:
-    """测试期间阻止系统睡眠（Windows: SetThreadExecutionState）。"""
+    """测试期间阻止系统睡眠 / 关闭显示器（Windows: SetThreadExecutionState）。
+
+    enabled=False 时不调用任何系统接口（用户可在界面 / 命令行关闭）；
+    prevent_display=False 时只阻止睡眠，不阻止显示器自动关闭（黑屏）。
+    """
 
     _ES_CONTINUOUS = 0x80000000
     _ES_SYSTEM_REQUIRED = 0x00000001
+    _ES_DISPLAY_REQUIRED = 0x00000002
 
-    def __init__(self) -> None:
+    def __init__(self, enabled: bool = True, prevent_display: bool = True) -> None:
+        self.enabled = bool(enabled)
+        self.prevent_display = bool(prevent_display)
         self._active = False
 
+    def flags(self) -> int:
+        """本次要设置的执行状态标志位：防睡眠 +（可选）防黑屏。"""
+        f = self._ES_CONTINUOUS | self._ES_SYSTEM_REQUIRED
+        if self.prevent_display:
+            f |= self._ES_DISPLAY_REQUIRED
+        return f
+
     def __enter__(self) -> "KeepAwake":
-        if platform.system() == "Windows":
+        if self.enabled and platform.system() == "Windows":
             try:
                 import ctypes
                 k32 = ctypes.windll.kernel32
-                k32.SetThreadExecutionState(self._ES_CONTINUOUS | self._ES_SYSTEM_REQUIRED)
+                k32.SetThreadExecutionState(self.flags())
                 self._active = True
             except Exception:
                 self._active = False

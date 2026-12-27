@@ -15,7 +15,7 @@
     不打开真实应用、不联网；图形负载不可用时自动降级为仅 CPU 负载。
   * 真实应用模式（profile=real，RealScenarioLoad）：每段改用真实负载 ——
     办公→Office 自动化（PowerPoint/Excel/Word）、网页→浏览器打开 B 站主页滑动浏览、
-    视频→浏览器播放 B 站视频、社交/会议→真实网络流量；
+    视频→浏览器播放 B 站视频、社交/会议→真实网络流量（默认每模块 5 / 5 / 5 / 1 分钟）；
     某段真实负载不可用时自动降级为对应的合成负载。
 """
 from __future__ import annotations
@@ -33,8 +33,11 @@ SIM_PROFILE = "sim"
 SIM_LABEL = "仿真 · 混合日常场景"
 DEFAULT_ROUND_MINUTES = 13.0
 
-# 真实应用混合场景：每个模块独立运行时间（分钟），默认各 10 分钟
+# 真实应用混合场景：每个模块独立运行时间（分钟），默认 办公 5 / 网页 5 / 视频 5 / 网络流量 1
 DEFAULT_SEGMENT_MINUTES = 10.0
+DEFAULT_SEGMENT_MINUTES_MAP: Dict[str, float] = {
+    "office": 5.0, "web": 5.0, "video": 5.0, "chat": 1.0,
+}
 REAL_SEGMENT_KEYS = ("office", "web", "video", "chat")
 
 # minutes 为默认每轮里的时长（各段之和 = 13），round_minutes 会按比例缩放
@@ -237,8 +240,9 @@ def real_segments(round_minutes: float = DEFAULT_ROUND_MINUTES,
                   minutes_map: Optional[Dict[str, float]] = None) -> List[Dict[str, Any]]:
     """真实应用模式的场景列表：与仿真模式相同的时间分配，但每段附带真实负载类型 real。
 
-    若提供 minutes_map（{"office": 10, "web": 10, "video": 10, "chat": 10}），
-    则各段时长直接取该映射（不再按比例缩放），支持每个模块独立自定义运行时间。
+    若提供 minutes_map（如 {"office": 5, "web": 5, "video": 5, "chat": 1}），
+    则各段时长直接取该映射（不再按比例缩放），支持每个模块独立自定义运行时间；
+    映射中缺省的键按该模块默认时长（DEFAULT_SEGMENT_MINUTES_MAP）补齐。
     """
     if minutes_map:
         base = SIM_SEGMENTS
@@ -247,10 +251,12 @@ def real_segments(round_minutes: float = DEFAULT_ROUND_MINUTES,
             d = dict(s)
             d["cpu"] = dict(s["cpu"])
             d["real"] = REAL_SEGMENT_KINDS.get(str(s["key"]), "office")
+            key = str(s["key"])
+            default_min = float(DEFAULT_SEGMENT_MINUTES_MAP.get(key, DEFAULT_SEGMENT_MINUTES))
             try:
-                mins = float(minutes_map.get(str(s["key"]), 10.0))
+                mins = float(minutes_map.get(key, default_min))
             except (TypeError, ValueError):
-                mins = 10.0
+                mins = default_min
             mins = max(0.02, min(240.0, mins))
             d["minutes"] = round(mins, 4)
             d["seconds"] = round(mins * 60.0, 3)
@@ -274,7 +280,14 @@ def real_scenario_brief(round_minutes: float = DEFAULT_ROUND_MINUTES,
     for s in segs:
         info = REAL_INFO.get(str(s["real"]), {})
         parts.append(f"{s['label']} {fmt_span(s['minutes'])}（{info.get('short', s['real'])}）")
-    head = f"每模块 {fmt_span(segs[0]['minutes'])}" if minutes_map else f"每轮 {fmt_span(rm)}"
+    if minutes_map:
+        mins_list = [float(s["minutes"]) for s in segs]
+        if max(mins_list) - min(mins_list) < 1e-6:
+            head = f"每模块 {fmt_span(mins_list[0])}"
+        else:
+            head = f"每轮 {fmt_span(sum(mins_list))}"
+    else:
+        head = f"每轮 {fmt_span(rm)}"
     return f"{head}：" + " → ".join(parts)
 
 

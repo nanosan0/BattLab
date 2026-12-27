@@ -332,9 +332,17 @@ class TestGuiRealConfig(unittest.TestCase):
         self.assertEqual(c["real_kind"], "video")
         self.assertEqual(c["gfx"], "real")
         self.assertIn("浏览器", c["gfx_desc"])
-        # 默认各模块 10 分钟
+        # 默认 办公 5 / 网页 5 / 视频 5 / 网络流量 1 分钟
         c = gui.GuiApi._normalize_config({"profile": "real"})
-        self.assertEqual(c["seg_minutes"], {"office": 10.0, "web": 10.0, "video": 10.0, "chat": 10.0})
+        self.assertEqual(c["seg_minutes"], {"office": 5.0, "web": 5.0, "video": 5.0, "chat": 1.0})
+        self.assertIn("每轮 16 分钟", c["gfx_desc"])
+        self.assertIn("办公生产力 5 分钟（Office）", c["gfx_desc"])
+        self.assertIn("社交 / 会议 1 分钟（网络）", c["gfx_desc"])
+        # 缺省键按各模块默认值补齐
+        segs = real_segments(13, {"office": 3})
+        self.assertAlmostEqual(segs[0]["minutes"], 3.0)
+        self.assertAlmostEqual(segs[1]["minutes"], 5.0)
+        self.assertAlmostEqual(segs[3]["minutes"], 1.0)
 
 
 def _mk_api(provider):

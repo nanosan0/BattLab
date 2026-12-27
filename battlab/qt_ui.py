@@ -32,7 +32,10 @@ from .gpu import GpuUsage
 from .gui import GuiApi, _res_path
 from .real import REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, probe_real
 from .real_web import DEFAULT_HOME_URL, DEFAULT_VIDEO_URL
-from .scenario import DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, SIM_PROFILE, real_scenario_brief, scenario_brief
+from .scenario import (
+    DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, DEFAULT_SEGMENT_MINUTES_MAP,
+    SIM_PROFILE, real_scenario_brief, scenario_brief,
+)
 from .util import CHART_MAX_SPAN, CHART_MIN_SPAN, clamp_view, fit_range, window_points, zoom_window
 
 # --------------------------------------------------------------------------
@@ -1208,7 +1211,7 @@ class MainWindow(QMainWindow):
                 box.addWidget(_lbl(label, "hint"))
                 sp = QSpinBox()
                 sp.setRange(1, 240)
-                sp.setValue(int(DEFAULT_SEGMENT_MINUTES))
+                sp.setValue(int(DEFAULT_SEGMENT_MINUTES_MAP.get(key, DEFAULT_SEGMENT_MINUTES)))
                 sp.setSuffix(" 分")
                 sp.setToolTip(f"{label}场景每次运行时长（分钟）")
                 box.addWidget(sp)
@@ -1259,6 +1262,15 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.cb_interval, 1, 1)
         grid.addWidget(self.cb_gfx, 1, 2)
         v.addLayout(grid)
+
+        self.chk_keep_awake = QCheckBox("测试中阻止睡眠和黑屏")
+        self.chk_keep_awake.setChecked(True)
+        self.chk_keep_awake.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_keep_awake.setToolTip(
+            "勾选（默认）：测试期间阻止系统自动睡眠和关闭显示器（黑屏），避免测试中途被打断。\n"
+            "取消勾选：不干预系统电源设置，系统可能按电源计划自动睡眠 / 熄屏。"
+        )
+        v.addWidget(self.chk_keep_awake)
 
         row_low = QHBoxLayout()
         row_low.setSpacing(8)
@@ -1634,6 +1646,7 @@ class MainWindow(QMainWindow):
             "gfx": self.cb_gfx.currentData() or "auto",
             "stop_at": float(self.cb_stop.currentData() or 5),
             "low_batt_stop": self.chk_low_stop.isChecked(),
+            "keep_awake": self.chk_keep_awake.isChecked(),
             "interval": float(self.cb_interval.currentData() or 5),
             "max_hours": 12.0,
             "name": "",

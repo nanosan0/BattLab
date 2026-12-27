@@ -37,7 +37,8 @@ from .real import (
 from .real_web import DEFAULT_HOME_URL as DEFAULT_WEB_URL
 from .real_web import DEFAULT_VIDEO_URL
 from .scenario import (
-    DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, REAL_SEGMENT_KEYS, SIM_LABEL, SIM_PROFILE,
+    DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, DEFAULT_SEGMENT_MINUTES_MAP, REAL_SEGMENT_KEYS,
+    SIM_LABEL, SIM_PROFILE,
     RealScenarioLoad, ScenarioLoad, ScenarioTracker, real_scenario_brief, real_segments,
     real_segment_line, scenario_brief, segment_line, sim_segments,
 )
@@ -328,6 +329,7 @@ class GuiApi:
             "gfx_level": cfg.get("gfx_level"),
             "gfx_desc": cfg.get("gfx_desc"),
             "low_batt_stop": bool(cfg.get("low_batt_stop", True)),
+            "keep_awake": bool(cfg.get("keep_awake", True)),
             "sim": t.get("sim"),
             "real": t.get("real"),
             "log": list(t["log"][-30:]),
@@ -410,16 +412,23 @@ class GuiApi:
             low_stop = raw_low.strip().lower() not in ("0", "false", "no", "off", "")
         else:
             low_stop = bool(raw_low)
+        # 测试期间阻止系统睡眠 / 黑屏（默认开启）
+        raw_awake = config.get("keep_awake", True)
+        if isinstance(raw_awake, str):
+            keep_awake = raw_awake.strip().lower() not in ("0", "false", "no", "off", "")
+        else:
+            keep_awake = bool(raw_awake)
         max_hours = clamp(config.get("max_hours"), 0.05, 48, 12)
         name = str(config.get("name") or "").strip()[:60]
         note = str(config.get("note") or "").strip()[:200]
         web_url = str(config.get("web_url") or "").strip() or DEFAULT_WEB_URL
         video_url = str(config.get("video_url") or "").strip() or DEFAULT_VIDEO_URL
-        # 各模块独立运行时间（分钟），默认各 10 分钟
+        # 各模块独立运行时间（分钟），默认 办公 5 / 网页 5 / 视频 5 / 网络流量 1
         seg_minutes = config.get("seg_minutes") or {}
         minutes_map: Dict[str, float] = {}
         for key in REAL_SEGMENT_KEYS:
-            minutes_map[key] = clamp(seg_minutes.get(key), 0.05, 240, DEFAULT_SEGMENT_MINUTES)
+            default_min = float(DEFAULT_SEGMENT_MINUTES_MAP.get(key, DEFAULT_SEGMENT_MINUTES))
+            minutes_map[key] = clamp(seg_minutes.get(key), 0.05, 240, default_min)
         if profile == SIM_PROFILE:
             # 仿真运行：场景轮换，图形负载随场景自动切换（忽略手动 gfx）
             rm = clamp(config.get("round_minutes"), 0.02, 240, DEFAULT_ROUND_MINUTES)
@@ -429,6 +438,7 @@ class GuiApi:
                 "profile_label": SIM_LABEL,
                 "mode": "sim",
                 "low_batt_stop": low_stop,
+                "keep_awake": keep_awake,
                 "round_minutes": rm,
                 "sim_brief": brief,
                 "gfx": "auto",
@@ -449,6 +459,7 @@ class GuiApi:
                     "profile_label": rp["label"],
                     "mode": "real",
                     "low_batt_stop": low_stop,
+                "keep_awake": keep_awake,
                     "round_minutes": DEFAULT_ROUND_MINUTES,
                     "seg_minutes": dict(minutes_map),
                     "sim_brief": brief,
@@ -470,6 +481,7 @@ class GuiApi:
                 "profile_label": rp["label"],
                 "mode": "real",
                 "low_batt_stop": low_stop,
+                "keep_awake": keep_awake,
                 "real_kind": kind,
                 "web_url": web_url,
                 "video_url": video_url,
@@ -495,6 +507,7 @@ class GuiApi:
             "profile_label": PROFILES[profile]["label"],
             "mode": "synthetic",
             "low_batt_stop": low_stop,
+            "keep_awake": keep_awake,
             "gfx": gfx,                       # auto / off / light / medium / heavy
             "gfx_level": gfx_level,           # 解析后的实际档位
             "gfx_desc": gfx_desc(gfx_level),
@@ -608,6 +621,7 @@ class GuiApi:
             "mode": cfg.get("mode") or "synthetic",
             "note": cfg["note"],
             "low_batt_stop": bool(cfg.get("low_batt_stop", True)),
+            "keep_awake": bool(cfg.get("keep_awake", True)),
             "interval": cfg["interval"],
             "started_at": started,
             "started_text": datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S"),
@@ -742,8 +756,13 @@ class GuiApi:
             )
             if not low_stop:
                 self._log("低电量自动停止已关闭：测试不会在停止电量阈值处结束，直到电量耗尽（0%）、手动停止或达到最长时长")
+            keep_awake = bool(cfg.get("keep_awake", True))
+            if keep_awake:
+                self._log("测试期间阻止系统睡眠和黑屏（可在左侧取消勾选「测试中阻止睡眠和黑屏」）")
+            else:
+                self._log("已关闭「阻止睡眠和黑屏」：测试期间系统可能按电源计划自动睡眠 / 熄屏")
 
-            with KeepAwake():
+            with KeepAwake(enabled=keep_awake, prevent_display=True):
                 load.start()
                 if tracked:
                     meta["gfx_active"] = bool(load.gfx_active)

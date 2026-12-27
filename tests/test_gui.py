@@ -221,6 +221,78 @@ class TestLowBatteryStop(unittest.TestCase):
                 self.assertIs(api.live()["test"]["low_batt_stop"], True)
 
 
+class TestKeepAwakeConfig(unittest.TestCase):
+    def test_keep_awake_flags(self):
+        from battlab.monitor import KeepAwake
+        self.assertEqual(
+            KeepAwake().flags(),
+            KeepAwake._ES_CONTINUOUS | KeepAwake._ES_SYSTEM_REQUIRED | KeepAwake._ES_DISPLAY_REQUIRED,
+        )
+        self.assertEqual(
+            KeepAwake(prevent_display=False).flags(),
+            KeepAwake._ES_CONTINUOUS | KeepAwake._ES_SYSTEM_REQUIRED,
+        )
+
+    def test_keep_awake_calls(self):
+        from battlab.monitor import KeepAwake
+        calls = []
+        fake_k32 = mock.Mock()
+        fake_k32.SetThreadExecutionState.side_effect = lambda f: calls.append(f)
+        with mock.patch("battlab.monitor.platform.system", return_value="Windows"), \
+                mock.patch("ctypes.windll", mock.Mock(kernel32=fake_k32), create=True):
+            with KeepAwake(enabled=True, prevent_display=True) as k:
+                self.assertTrue(k._active)
+            self.assertEqual(calls, [0x80000003, 0x80000000])
+            calls.clear()
+            with KeepAwake(enabled=False) as k2:
+                self.assertFalse(k2._active)
+            self.assertEqual(calls, [])
+            calls.clear()
+            with KeepAwake(enabled=True, prevent_display=False):
+                pass
+            self.assertEqual(calls, [0x80000001, 0x80000000])
+
+    def test_normalize_keep_awake(self):
+        for prof in ("sim", "real", "real_web", "office"):
+            c = gui.GuiApi._normalize_config({"profile": prof})
+            self.assertIs(c["keep_awake"], True, prof)
+            c = gui.GuiApi._normalize_config({"profile": prof, "keep_awake": False})
+            self.assertIs(c["keep_awake"], False, prof)
+        c = gui.GuiApi._normalize_config({"profile": "office", "keep_awake": "false"})
+        self.assertIs(c["keep_awake"], False)
+        c = gui.GuiApi._normalize_config({"profile": "office", "keep_awake": "1"})
+        self.assertIs(c["keep_awake"], True)
+
+    def test_disabled_logged_and_meta(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5,
+                                    "keep_awake": False})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=15)
+                self.assertIs(api.live()["test"]["keep_awake"], False)
+                self.assertTrue(any("已关闭「阻止睡眠和黑屏」" in ln for ln in api.test["log"]))
+                rd = Path(tmp) / api.test["result"]["run_id"]
+                meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
+                self.assertIs(meta["keep_awake"], False)
+
+    def test_enabled_by_default_logged(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=15)
+                self.assertIs(api.live()["test"]["keep_awake"], True)
+                self.assertTrue(any("阻止系统睡眠和黑屏" in ln for ln in api.test["log"]))
+                rd = Path(tmp) / api.test["result"]["run_id"]
+                meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
+                self.assertIs(meta["keep_awake"], True)
+
+
 class TestReportsAndSafety(unittest.TestCase):
     def test_path_traversal_rejected(self):
         api = make_api(NoBatteryProvider())
