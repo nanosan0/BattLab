@@ -647,6 +647,19 @@ class GuiApi:
 
     def _run_test(self, cfg: Dict[str, Any], evt: threading.Event) -> None:
         started = time.time()
+        # 独立计时线程：从点击「开始测试」起就持续刷新界面运行时间，
+        # 不受真实负载启动阶段（浏览器/Office 初始化需 18~25 秒）阻塞影响。
+        elapsed_stop = threading.Event()
+
+        def _elapsed_clock() -> None:
+            while not elapsed_stop.is_set():
+                with self.lock:
+                    if self.test["status"] == "running":
+                        self.test["elapsed"] = time.time() - started
+                elapsed_stop.wait(0.5)
+
+        threading.Thread(target=_elapsed_clock, name="battlab-elapsed", daemon=True).start()
+
         run_id: Optional[str] = None
         rec: Optional[Recorder] = None
         prov = self.provider
@@ -766,7 +779,7 @@ class GuiApi:
                             last_real_detail = getattr(load, "detail", "")
                             last_real_active = bool(getattr(load, "active", False))
                         with self.lock:
-                            self.test["elapsed"] = elapsed
+                            # elapsed 由独立计时线程持续刷新（见 _run_test 开头）
                             self.test["percent"] = pct
                             self.test["power_w"] = r.power_w
                             self.test["samples"] += 1
@@ -881,10 +894,12 @@ class GuiApi:
                     "summary": _slim_summary(summary),
                 }
                 self.test["status"] = "done"
-                if cfg.get("mode") == "real" and last_ts_clock is not None and t0_read is not None:
-                    self.test["elapsed"] = max(0.0, last_ts_clock - t0_read)
+                # 统一口径：运行时间从点击「开始测试」起算（含真实负载启动耗时），
+                # 与界面计时线程一致；无读数时才回退到读数时间差。
+                if readings:
+                    self.test["elapsed"] = max(0.0, time.time() - started)
                 else:
-                    self.test["elapsed"] = (readings[-1].ts - readings[0].ts) if readings else (time.time() - started)
+                    self.test["elapsed"] = 0.0
                 if isinstance(prov, VirtualBattery):
                     prov.held = True         # 测试结束：虚拟电池暂停放电
             self._log("测试完成，报告已生成")
@@ -899,6 +914,7 @@ class GuiApi:
                     "stop_reason": str(exc), "summary": {"ok": False, "notes": [str(exc)]},
                 }
         finally:
+            elapsed_stop.set()
             try:
                 load.stop()
             except Exception:

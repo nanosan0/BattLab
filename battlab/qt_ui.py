@@ -996,7 +996,8 @@ class MainWindow(QMainWindow):
         grid2.setSpacing(6)
         self.v_avg = self._cell(grid2, 0, 0, "平均功率", "--", C_GREEN)
         self.v_samples = self._cell(grid2, 0, 1, "采样点", "0", C_BLUE)
-        self.v_state = self._cell(grid2, 0, 2, "测试状态", "空闲", C_MUTED)
+        self.v_est = self._cell(grid2, 0, 2, "预计续航", "--", C_ORANGE)
+        self.v_state = self._cell(grid2, 0, 3, "测试状态", "空闲", C_MUTED)
         v.addLayout(grid2)
         v.addStretch(1)
         return card
@@ -1315,6 +1316,17 @@ class MainWindow(QMainWindow):
         gv = self.gpu.read()
         self.v_gpu.setText(f"{gv:.0f}%" if gv is not None else "--")
         self.v_state.setText({"idle": "空闲", "running": "测试中", "done": "已完成"}.get(st, st))
+
+        # 预计可用续航：剩余能量(Wh) ÷ 当前放电功率(W)
+        est_pw = (t.get("power_w") if st != "idle" else b.get("power_w"))
+        full_wh = b.get("full_wh")
+        pct_est = t.get("percent") if st != "idle" else b.get("percent")
+        if (full_wh and pct_est is not None and est_pw and abs(est_pw) > 0.1):
+            remain_wh = full_wh * (pct_est / 100.0)
+            est_h = remain_wh / abs(est_pw)
+            self.v_est.setText(_hm(est_h * 60.0))
+        else:
+            self.v_est.setText("--")
 
         # 进度
         if st == "running" and t.get("percent") is not None:

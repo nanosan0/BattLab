@@ -1,13 +1,17 @@
 """真实 Office 自动化负载：PowerPoint 放映、Excel 公式重算、Word 滚动。
 
 用本机已安装的 Microsoft Office（通过 win32com / COM 自动化驱动），按设定时长
-在可用应用之间轮换（默认 20 秒换一个，全部按顺序循环）：
+在可用应用之间轮换（默认每个应用 2 分钟，全部按顺序循环）：
 
   * PowerPoint —— 现场生成含形状 / 文字 / 动画的演示文稿，循环全屏放映（自动换页）
   * Excel      —— 生成 4000 行公式表（三角函数 / 累积求和 / 索引），持续整表重算 + 滚动，
                  并穿插“选中单元格 → 输入文字 → 清空删除”的编辑动作
   * Word       —— 生成多页长文档，持续快速滚动翻页（触发重排 / 重绘），并穿插
                  “末尾输入文字 → 逐字删除回退”的打字编辑动作
+
+三个应用**只启动一次、全程保持打开**：轮到某个应用时激活它的负载，切换时仅暂停
+当前负载、不关闭该应用；直到整个 Office 项目结束（stop() 被调用，即切换到浏览器 /
+视频 / 网络等其他真实负载）时才统一关闭所有 Office 文档与进程。
 
 检测到已装 Office 才启用；某个应用启动失败或不可用会自动跳过，全部不可用时
 error 记录原因（上层降级为合成负载）。停止时关闭文档、退出应用；若进程仍残留，
@@ -126,7 +130,7 @@ class OfficeLoad(BaseRealLoad):
     label = "真实 Office 自动化"
     desc = "PowerPoint 放映 / Excel 编辑重算 / Word 输入编辑（本机 Office COM 自动化）"
 
-    def __init__(self, apps: Optional[List[str]] = None, switch_seconds: float = 20.0) -> None:
+    def __init__(self, apps: Optional[List[str]] = None, switch_seconds: float = 120.0) -> None:
         super().__init__()
         self.requested_apps = list(apps) if apps else None
         self.switch_seconds = max(4.0, float(switch_seconds))
@@ -136,6 +140,8 @@ class OfficeLoad(BaseRealLoad):
         self._apps: List[str] = []
         self._pid: Optional[int] = None
         self._last_error: Optional[str] = None
+        # 持久化：每个应用只启动一次，切换时保留 app + 文档，直到整个项目结束才关闭
+        self._apps_state: Dict[str, Dict[str, object]] = {}
 
     # ---- 可用性 ----
     @classmethod
@@ -192,18 +198,37 @@ class OfficeLoad(BaseRealLoad):
         self._stop.set()
         t = self._thread
         if t is not None and t is not threading.current_thread():
-            t.join(timeout=6.0)
+            t.join(timeout=8.0)
             if t.is_alive():
                 # COM 调用可能正忙：直接结束我们启动的 Office 进程，让线程解阻塞
-                pid = self._pid
-                if pid:
-                    kill_name_tree(pid)
+                self._kill_all_apps()
                 t.join(timeout=6.0)
+        # 兜底：确保所有已启动的 Office 应用被关闭
+        self._kill_all_apps()
         self._thread = None
         self.current_app = None
         self._pid = None
+        self._apps_state = {}
 
-    # ---- 线程主体：应用轮换 ----
+    def _kill_all_apps(self) -> None:
+        """结束本项目启动过的所有 Office 进程（按 PID 差集识别）。"""
+        try:
+            for key in list(self._apps_state.keys()):
+                state = self._apps_state.pop(key, {})
+                app = state.get("app")
+                if app is not None:
+                    try:
+                        app.Quit()
+                    except Exception:
+                        pass
+                pid = state.get("pid")
+                if pid:
+                    kill_name_tree(pid)
+        except Exception:
+            pass
+        self._release()
+
+    # ---- 线程主体：应用轮换（每个应用只启动一次，切换不关闭） ----
     def _run(self) -> None:
         try:
             import pythoncom
@@ -218,11 +243,12 @@ class OfficeLoad(BaseRealLoad):
             while not self._stop.is_set():
                 app_key = self._apps[idx % len(self._apps)]
                 idx += 1
-                t0 = time.time()
-                self.current_app = None
+                deadline = time.time() + self.switch_seconds
+                self.current_app = app_key
                 ok = False
                 try:
-                    self._run_one(app_key, t0 + self.switch_seconds)
+                    # 首次使用该应用时启动并创建文档；之后复用已有实例
+                    self._activate(app_key, deadline)
                     ok = True
                     consecutive_fail = 0
                 except Exception as exc:  # noqa: BLE001
@@ -241,15 +267,21 @@ class OfficeLoad(BaseRealLoad):
             self.error = str(exc) or type(exc).__name__
         finally:
             self.current_app = None
+            # 整个项目结束：统一关闭所有已启动的 Office 应用
+            try:
+                self._kill_all_apps()
+            except Exception:
+                pass
             pythoncom.CoUninitialize()
 
-    def _run_one(self, key: str, deadline: float) -> None:
+    def _activate(self, key: str, deadline: float) -> None:
+        """激活某个应用的负载：首次启动并创建文档，之后复用已有实例继续施加负载。"""
         if key == "ppt":
-            self._run_ppt(deadline)
+            self._activate_ppt(deadline)
         elif key == "excel":
-            self._run_excel(deadline)
+            self._activate_excel(deadline)
         else:
-            self._run_word(deadline)
+            self._activate_word(deadline)
 
     def _should_stop(self, deadline: float) -> bool:
         return self._stop.is_set() or time.time() >= deadline
@@ -263,17 +295,15 @@ class OfficeLoad(BaseRealLoad):
         return app
 
     # ---- PowerPoint ----
-    def _run_ppt(self, deadline: float) -> None:
-        state: Dict[str, object] = {}
-
-        def work() -> None:
+    def _activate_ppt(self, deadline: float) -> None:
+        state = self._apps_state.get("ppt")
+        if state is None:
+            # 首次：启动应用 + 生成演示文稿
             app = self._dispatch("PowerPoint.Application", "POWERPNT.EXE")
-            state["app"] = app
+            pid = self._pid
             app.Visible = True
-            self.current_app = "ppt"
             self.stage = "生成演示文稿…"
             pres = app.Presentations.Add()
-            state["pres"] = pres
             n_slides = 6
             for i in range(n_slides):
                 slide = pres.Slides.Add(i + 1, 12)  # ppLayoutBlank
@@ -298,66 +328,44 @@ class OfficeLoad(BaseRealLoad):
                 except Exception:
                     pass
             del slide, shp, tf
-            self.stage = f"放映中（{n_slides} 页自动换页循环）"
-            ss = pres.SlideShowSettings
-            try:
-                ss.LoopUntilStopped = -1
-            except Exception:
-                pass
-            try:
-                ss.ShowWithAnimation = -1
-            except Exception:
-                pass
-            ss.Run()
-            del ss
-            while not self._should_stop(deadline):
-                time.sleep(0.15)
-
+            state = {"app": app, "pres": pres, "pid": pid}
+            self._apps_state["ppt"] = state
+        else:
+            app = state["app"]
+            pres = state["pres"]
+        # 每次激活：重新开始放映
+        self.stage = "放映中（6 页自动换页循环）"
+        ss = pres.SlideShowSettings
         try:
-            work()
-        finally:
-            app = state.pop("app", None)
-            pres = state.pop("pres", None)
-            try:
-                if pres is not None:
-                    try:
-                        pres.SlideShowWindow.View.Exit()
-                    except Exception:
-                        pass
-                    try:
-                        pres.Saved = True
-                    except Exception:
-                        pass
-                    try:
-                        pres.Close()
-                    except Exception:
-                        pass
-                if app is not None:
-                    try:
-                        app.Quit()
-                    except Exception:
-                        pass
-            finally:
-                del pres, app, state
-                self._release()
+            ss.LoopUntilStopped = -1
+        except Exception:
+            pass
+        try:
+            ss.ShowWithAnimation = -1
+        except Exception:
+            pass
+        try:
+            ss.Run()
+        except Exception:
+            pass
+        del ss
+        while not self._should_stop(deadline):
+            time.sleep(0.15)
 
     # ---- Excel ----
-    def _run_excel(self, deadline: float) -> None:
-        state: Dict[str, object] = {}
-
-        def work() -> None:
+    def _activate_excel(self, deadline: float) -> None:
+        state = self._apps_state.get("excel")
+        if state is None:
             app = self._dispatch("Excel.Application", "EXCEL.EXE")
-            state["app"] = app
+            pid = self._pid
             app.Visible = True
             app.DisplayAlerts = False
             try:
                 app.ScreenUpdating = True
             except Exception:
                 pass
-            self.current_app = "excel"
             self.stage = "生成公式表…"
             wb = app.Workbooks.Add()
-            state["wb"] = wb
             ws = wb.Worksheets(1)
             rows = 4000
             ws.Range("A1").Resize(rows, 1).Value = tuple((i,) for i in range(1, rows + 1))
@@ -368,43 +376,66 @@ class OfficeLoad(BaseRealLoad):
             ws.Range("D1").Resize(rows, 1).FormulaR1C1 = (
                 "=IF(MOD(RC[-3],2)=0,RC[-1]*1.2-RC[-2],RC[-1]*0.8+RC[-2])")
             ws.Range("F1").Formula = f"=SUM(D1:D{rows})"
-            # 预留一个编辑区：第 H 列留空，供后续模拟打字 / 删除
             ws.Range("H1").Resize(rows, 1).NumberFormat = "@"
             del ws
-            self.stage = f"公式重算 + 单元格输入（{rows} 行 × 4 列）"
-            n = 0
-            while not self._should_stop(deadline):
-                app.CalculateFull()
-                n += 1
-                # 每 3 次重算，穿插一次“选中单元格 → 输入文字 → 删除”的编辑动作
-                if n % 3 == 0:
-                    self._excel_edit(app)
-                if n % 40 == 0:
-                    try:
-                        r = int(app.ActiveWindow.ScrollRow)
-                        app.ActiveWindow.ScrollRow = (r + 67) % (rows - 40) + 1
-                    except Exception:
-                        pass
+            state = {"app": app, "wb": wb, "pid": pid}
+            self._apps_state["excel"] = state
+        else:
+            app = state["app"]
+        self.stage = "公式重算 + 单元格输入（4000 行 × 4 列）"
+        n = 0
+        while not self._should_stop(deadline):
+            app.CalculateFull()
+            n += 1
+            if n % 3 == 0:
+                self._excel_edit(app)
+            if n % 40 == 0:
+                try:
+                    r = int(app.ActiveWindow.ScrollRow)
+                    app.ActiveWindow.ScrollRow = (r + 67) % 3960 + 1
+                except Exception:
+                    pass
 
-        try:
-            work()
-        finally:
-            app = state.pop("app", None)
-            wb = state.pop("wb", None)
+    # ---- Word ----
+    def _activate_word(self, deadline: float) -> None:
+        state = self._apps_state.get("word")
+        if state is None:
+            app = self._dispatch("Word.Application", "WINWORD.EXE")
+            pid = self._pid
+            app.Visible = True
             try:
-                if wb is not None:
-                    try:
-                        wb.Close(False)
-                    except Exception:
-                        pass
-                if app is not None:
-                    try:
-                        app.Quit()
-                    except Exception:
-                        pass
-            finally:
-                del wb, app, state
-                self._release()
+                app.DisplayAlerts = 0  # wdAlertsNone
+            except Exception:
+                pass
+            self.stage = "生成文档…"
+            doc = app.Documents.Add()
+            para = ("BattLab 真实办公负载测试段落：文档滚动、重排与页面渲染。"
+                    "The quick brown fox jumps over the lazy dog. "
+                    "0123456789 表格 图表 演示 文稿 报表 汇总 分析 " * 4 + "\r\n")
+            doc.Content.Text = para * 500
+            doc.Repaginate()
+            try:
+                pages = int(doc.ComputeStatistics(2))  # wdStatisticPages
+            except Exception:
+                pages = 100
+            state = {"app": app, "doc": doc, "pid": pid, "pages": pages}
+            self._apps_state["word"] = state
+        else:
+            app = state["app"]
+            doc = state["doc"]
+            pages = state.get("pages", 100)
+        self.stage = f"滚动 + 输入编辑（{pages} 页文档）"
+        n = 0
+        while not self._should_stop(deadline):
+            n += 1
+            if n % 4 == 0:
+                self._word_edit(app, doc)
+            app.Selection.MoveDown(Unit=5, Count=12)  # wdLine
+            try:
+                if int(app.Selection.Information(3)) >= pages - 1:  # wdActiveEndPageNumber
+                    app.Selection.HomeKey(Unit=6)  # wdStory
+            except Exception:
+                app.Selection.HomeKey(Unit=6)
 
     def _excel_edit(self, app) -> None:
         """在单元格里模拟日常输入：选中一个单元格 → 键入文字/数字 → 停留 → 清空。"""
@@ -424,64 +455,6 @@ class OfficeLoad(BaseRealLoad):
             pass
 
     # ---- Word ----
-    def _run_word(self, deadline: float) -> None:
-        state: Dict[str, object] = {}
-
-        def work() -> None:
-            app = self._dispatch("Word.Application", "WINWORD.EXE")
-            state["app"] = app
-            app.Visible = True
-            try:
-                app.DisplayAlerts = 0  # wdAlertsNone
-            except Exception:
-                pass
-            self.current_app = "word"
-            self.stage = "生成文档…"
-            doc = app.Documents.Add()
-            state["doc"] = doc
-            para = ("BattLab 真实办公负载测试段落：文档滚动、重排与页面渲染。"
-                    "The quick brown fox jumps over the lazy dog. "
-                    "0123456789 表格 图表 演示 文稿 报表 汇总 分析 " * 4 + "\r\n")
-            doc.Content.Text = para * 500
-            doc.Repaginate()
-            try:
-                pages = int(doc.ComputeStatistics(2))  # wdStatisticPages
-            except Exception:
-                pages = 100
-            self.stage = f"滚动 + 输入编辑（{pages} 页文档）"
-            n = 0
-            while not self._should_stop(deadline):
-                n += 1
-                # 每 4 次滚动，穿插一次“输入文字 → 逐字删除”的编辑动作
-                if n % 4 == 0:
-                    self._word_edit(app, doc)
-                app.Selection.MoveDown(Unit=5, Count=12)  # wdLine
-                try:
-                    if int(app.Selection.Information(3)) >= pages - 1:  # wdActiveEndPageNumber
-                        app.Selection.HomeKey(Unit=6)  # wdStory
-                except Exception:
-                    app.Selection.HomeKey(Unit=6)
-
-        try:
-            work()
-        finally:
-            app = state.pop("app", None)
-            doc = state.pop("doc", None)
-            try:
-                if doc is not None:
-                    try:
-                        doc.Close(0)  # wdDoNotSaveChanges
-                    except Exception:
-                        pass
-                if app is not None:
-                    try:
-                        app.Quit()
-                    except Exception:
-                        pass
-            finally:
-                del doc, app, state
-                self._release()
-
     def _word_edit(self, app, doc) -> None:
         """在文档中模拟日常打字：定位末尾 → 输入一段文字 → 逐字删除回退。"""
         try:
@@ -503,9 +476,10 @@ class OfficeLoad(BaseRealLoad):
             pass
 
     def _release(self) -> None:
-        """释放 COM 引用并确认 Office 进程退出，残留则强制结束。"""
-        pid = self._pid
+        """释放 COM 引用并确认残留的 Office 进程退出，残留则强制结束。"""
+        # 清理已弹出（pop）的应用状态里的进程
         gc.collect()
+        pid = self._pid
         if pid and not _wait_gone(pid, timeout=3.0):
             kill_name_tree(pid)
             _wait_gone(pid, timeout=2.0)
