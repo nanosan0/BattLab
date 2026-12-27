@@ -1,7 +1,7 @@
 """小型格式化辅助。"""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, List, Optional, Sequence
 
 
 def fmt_duration(seconds: Optional[float]) -> str:
@@ -50,3 +50,33 @@ def num(value, digits: int = 1, unit: str = "") -> str:
     except (TypeError, ValueError):
         return "--"
     return text + (f" {unit}" if unit else "")
+
+
+def window_points(points: Sequence[Any], window: float) -> List[Any]:
+    """滑动时间窗口：只保留最近 ``window`` 秒内的点，并把时间戳平移到 0 起点。
+
+    实时曲线用。数据行第 0 列是时间（秒，可以是相对起点持续累加的绝对秒数）。
+    绘制前统一做窗口化——按最新时间戳取 ``[t_max - window, t_max]`` 再减去
+    ``t_max - window``，于是曲线永远填满整个图宽、新点从右侧进入、老点从左侧
+    滚出，不依赖调用方裁剪或归零时间戳（避免删头后时间仍从 110s 起导致左侧
+    整段空白的 bug）。
+    """
+    rows = []
+    for row in points or []:
+        try:
+            t = float(row[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        rows.append((t, row))
+    if not rows:
+        return []
+    t_max = max(t for t, _ in rows)
+    t_lo = max(0.0, t_max - float(window))
+    out: List[Any] = []
+    for t, row in rows:
+        if t < t_lo - 1e-9:
+            continue
+        r2 = list(row)
+        r2[0] = round(t - t_lo, 2)
+        out.append(r2)
+    return out

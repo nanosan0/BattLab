@@ -117,6 +117,7 @@ def _battery_dict(r, st: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     percent = _num(r.percent, 1)
+    # power_w 已在 poller 里做过 30 秒窗口平滑（抗 Surface Rate 抖动），此处直接用
     power = _num(r.power_w, 2)
     full = _num(r.full_charge_wh if r.full_charge_wh is not None else st.get("full_charge_wh"), 2)
     design = _num(r.design_wh if r.design_wh is not None else st.get("design_wh"), 2)
@@ -197,6 +198,9 @@ class GuiApi:
         self.latest = None
         self._poller: Optional[threading.Thread] = None
         self.monitor: Dict[str, Any] = {"running": False, "t0": None, "points": []}
+        # 功率平滑：Surface 等设备 Rate 抖动较大，用滚动窗口取中位数/均值，
+        # 界面实时功率 / 预计续航用平滑值，避免跳变与偶发 0 值。
+        self._pw_window: List[float] = []   # 最近 N 秒的放电功率采样（仅放电正值）
         self.test: Dict[str, Any] = {
             "status": "idle",          # idle | running | done
             "config": None,
@@ -255,8 +259,22 @@ class GuiApi:
             if r is not None:
                 with self.lock:
                     if prov is self.provider:
+                        # 功率平滑窗口：只吸收「放电正值」，充电/0/None 跳过，
+                        # 避免把充电负值或偶发 0 混进放电均值。
+                        if r.power_w is not None and r.power_w > 0:
+                            self._pw_window.append(float(r.power_w))
+                            # 约 30 秒窗口（poller 1 秒一次）
+                            if len(self._pw_window) > 30:
+                                self._pw_window.pop(0)
+                        # 把平滑后的放电功率写回读数，下游（_battery_dict / 界面）直接取平滑值
+                        if r.power_w is not None and r.power_w > 0 and len(self._pw_window) >= 2:
+                            s = sorted(self._pw_window)
+                            r.power_w = round((s[len(s) // 2] + sum(self._pw_window) / len(self._pw_window)) / 2.0, 2)
                         self.latest = r
-                        # 滚动缓冲：最近约 7 分钟的读数，供界面实时曲线使用
+                        # 滚动缓冲：最近约 7 分钟的读数（poller 1 秒一次 → 420 个点）。
+                        # 时间戳统一相对 monitor 起点 t0 累加，不在这里做归零/重排：
+                        # 实时曲线由 ChartWidget 按「最近 7 分钟滑动窗口」自行裁剪并平移 X 轴，
+                        # 避免删头后时间戳仍从旧值起算导致曲线左侧整段空白。
                         if self.monitor["t0"] is None:
                             self.monitor["t0"] = r.ts
                         self.monitor["points"].append([
@@ -265,7 +283,7 @@ class GuiApi:
                             _num(r.power_w, 2),
                         ])
                         if len(self.monitor["points"]) > 420:
-                            del self.monitor["points"][:-420]
+                            del self.monitor["points"][:len(self.monitor["points"]) - 420]
             time.sleep(1.0)
 
     # ---- 实时状态 ----

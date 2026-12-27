@@ -33,6 +33,7 @@ from .gui import GuiApi, _res_path
 from .real import REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, probe_real
 from .real_web import DEFAULT_HOME_URL, DEFAULT_VIDEO_URL
 from .scenario import DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, SIM_PROFILE, real_scenario_brief, scenario_brief
+from .util import window_points
 
 # --------------------------------------------------------------------------
 # 配色
@@ -358,18 +359,23 @@ _OVERVIEW_SERIES = [
     ("cpu_power", 4, "CPU功耗", C_RED),
     ("mem", 5, "内存", C_CYAN),
 ]
+# 实时曲线滑动时间窗口（秒）：始终只显示最近约 7 分钟。
+# 窗口化在绘制前由 window_points 统一完成（取 [最新时间-窗口, 最新时间] 并平移到 0 起），
+# 不依赖调用方裁剪/归零时间戳，所以曲线永远填满图宽、持续右移滚动。
+CHART_WINDOW_SECONDS = 420.0
 
 
 class ChartWidget(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.points: List[Any] = []
-        self.metric = "overview"   # overview | percent | power | cpu | mem
+        self.metric = "overview"   # overview | percent | power | cpu | cpu_power | mem
         self.setMinimumHeight(210)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_data(self, points: List[Any], metric: str) -> None:
-        self.points = points or []
+        # 滑动窗口：只保留最近 CHART_WINDOW_SECONDS 秒并把时间平移到 0 起点
+        self.points = window_points(points, CHART_WINDOW_SECONDS)
         self.metric = metric if metric in _METRICS else "overview"
         self.update()
 
@@ -736,7 +742,7 @@ class MainWindow(QMainWindow):
         self._metric = "overview"
         self._last_status = "idle"
         self._reports_dialog: Optional[ReportsDialog] = None
-        self._history: List[List[Any]] = []   # [时间秒, 电量%, 功率W, cpu%, mem%]
+        self._history: List[List[Any]] = []   # [时间秒, 电量%, 功率W, cpu%, cpu功耗W, 内存%]
         self._hist_t0: Optional[float] = None
 
         self.setWindowTitle("BattLab · 笔记本电池健康与续航测试")
@@ -1331,8 +1337,9 @@ class MainWindow(QMainWindow):
             round(cpu_pwr_now, 2) if cpu_pwr_now is not None else None,
             round(mem_now, 1),
         ])
-        if len(self._history) > 420:
-            del self._history[:-420]
+        if len(self._history) > 900:
+            # 0.5s 一点：保留约 450 秒（略多于 420s 的滑动窗口），窗口化由 ChartWidget 负责
+            del self._history[:-900]
 
         pts = self._history
         pws = [p[2] for p in pts if len(p) > 2 and p[2] is not None and p[2] > 0]

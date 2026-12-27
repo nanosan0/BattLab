@@ -18,7 +18,7 @@ from battlab.providers import VirtualBattery, create_provider
 from battlab.readings import Reading, read_csv, write_csv
 from battlab.report import line_chart, render_report, _nice_bounds
 from battlab.stress import LoadGenerator
-from battlab.util import fmt_duration, fmt_hm, fmt_hours
+from battlab.util import fmt_duration, fmt_hm, fmt_hours, window_points
 
 
 class TestMath(unittest.TestCase):
@@ -336,6 +336,45 @@ class TestFormat(unittest.TestCase):
         self.assertEqual(fmt_duration(9), "9 秒")
         self.assertEqual(fmt_hours(270), "4.50 h")
         self.assertEqual(fmt_hm(None), "--")
+
+
+class TestWindowPoints(unittest.TestCase):
+    """实时曲线滑动窗口（修复「删头后左侧整段空白」的替代方案）。"""
+
+    def test_short_history_keeps_origin(self):
+        rows = [[0.0, 100, 12.0], [30.0, 99, 12.5], [60.0, 98, 13.0]]
+        out = window_points(rows, 420.0)
+        self.assertEqual([r[0] for r in out], [0.0, 30.0, 60.0])
+
+    def test_trims_to_window_and_rebases(self):
+        rows = [[float(t), 100 - t * 0.01, 10.0] for t in range(0, 531)]
+        out = window_points(rows, 420.0)
+        self.assertEqual(len(out), 421)
+        self.assertEqual(out[0][0], 0.0)
+        self.assertEqual(out[-1][0], 420.0)
+        # 保留的是最新 420 秒（原 110..530），不是最旧的
+        self.assertAlmostEqual(out[0][1], 100 - 110 * 0.01)
+        self.assertAlmostEqual(out[-1][1], 100 - 530 * 0.01)
+
+    def test_trimmed_head_still_starts_at_zero(self):
+        # 模拟旧 bug 现场：数据已删掉头部，时间戳从 110s 起
+        rows = [[float(t), 50.0] for t in range(110, 531)]
+        out = window_points(rows, 420.0)
+        self.assertEqual(out[0][0], 0.0)
+        self.assertEqual(out[-1][0], 420.0)
+
+    def test_absolute_timestamps(self):
+        # 绝对时间戳（非 0 起点）同样能被窗口化
+        rows = [[1700000000.0 + t, 80.0] for t in range(0, 500, 10)]
+        out = window_points(rows, 420.0)
+        self.assertEqual(out[0][0], 0.0)
+        self.assertLessEqual(out[-1][0], 420.0)
+        self.assertGreaterEqual(len(out), 42)
+
+    def test_empty_and_bad_rows(self):
+        self.assertEqual(window_points([], 420.0), [])
+        self.assertEqual(window_points([[None, 1], ["x", 2]], 420.0), [])
+        self.assertEqual(len(window_points([[0.0, 1], [1.0, 2]], 420.0)), 2)
 
 
 if __name__ == "__main__":
