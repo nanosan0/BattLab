@@ -298,7 +298,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
 
     header = (
         '<header>'
-        '<div class="eyebrow">BattLab · Battery Endurance Report</div>'
+        '<div class="eyebrow">笔记本续航仿真测试 · Battery Endurance Report</div>'
         f'<h1>{esc(title)}</h1>'
         '<div class="meta">'
         f'<span>生成时间 <b>{esc(generated)}</b></span>'
@@ -306,7 +306,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
         f'<span>采样间隔 <b>{esc(str(meta.get("interval", "—")))} 秒</b></span>'
         + (f'<span>{gfx_label} <b>{esc(str(meta.get("gfx_desc")))}</b></span>'
            if meta.get("gfx_desc") and meta.get("gfx", "off") != "off" else '')
-        + f'<span>工具版本 <b>BattLab {esc(str(meta.get("version", "1.0.0")))}</b></span>'
+        + f'<span>工具版本 <b>笔记本续航仿真测试 {esc(str(meta.get("version", "1.0.0")))}</b></span>'
         + ('<span>数据来源 <b>虚拟电池（模拟数据）</b></span>' if simulated else '')
         + '</div></header>'
     )
@@ -496,7 +496,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
 </section>
 
 <footer>
-  由 BattLab v{esc(str(meta.get("version", "1.0.0")))} 生成 · {esc(host_line or "本机")} · 报告时间 {esc(generated)}
+  由 笔记本续航仿真测试 v{esc(str(meta.get("version", "1.0.0")))} 生成 · {esc(host_line or "本机")} · 报告时间 {esc(generated)}
 </footer>
 """
 

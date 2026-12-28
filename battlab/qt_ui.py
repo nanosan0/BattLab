@@ -1102,7 +1102,7 @@ class MainWindow(QMainWindow):
         self._hist_t0: Optional[float] = None
         self._accent_labels: List[Tuple[QLabel, str]] = []   # 随主题刷新颜色的数值标签
 
-        self.setWindowTitle("BattLab · 笔记本电池健康与续航测试")
+        self.setWindowTitle("笔记本续航仿真测试")
         self.resize(1290, 980)
         self.setMinimumSize(1100, 720)
 
@@ -1168,8 +1168,8 @@ class MainWindow(QMainWindow):
         h.addWidget(ic)
         col = QVBoxLayout()
         col.setSpacing(0)
-        col.addWidget(_lbl("笔记本电池健康与续航测试", "h1"))
-        col.addWidget(_lbl(f"BattLab v{__version__} · 电量 / 功率 / 健康度 / 续航评测", "sub"))
+        col.addWidget(_lbl("笔记本续航仿真测试", "h1"))
+        col.addWidget(_lbl(f"v{__version__} · 电量 / 功率 / 健康度 / 续航评测", "sub"))
         h.addLayout(col)
         h.addStretch(1)
         self.btn_theme = QPushButton("🌙 黑暗" if _CURRENT_THEME == "light" else "☀ 明亮")

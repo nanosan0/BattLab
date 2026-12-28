@@ -170,7 +170,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     st = provider.static_info()
     r = provider.read()
 
-    print(f"BattLab {__version__} · 电池信息")
+    print(f"笔记本续航仿真测试 {__version__} · 电池信息")
     print(LINE)
     if not r.present:
         print("  未检测到电池。")
@@ -405,7 +405,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         meta["real"] = {"kind": real_kind, "label": REAL_INFO[real_kind]["label"],
                         "desc": REAL_INFO[real_kind]["desc"]}
 
-    print(f"BattLab {__version__} · 续航测试")
+    print(f"笔记本续航仿真测试 {__version__} · 续航测试")
     print(LINE)
     if virtual:
         print("  虚拟电池   已跳过电池检测 · 模拟数据 · 按真实时间放电（不代表真实电池）")
@@ -656,7 +656,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     import platform
 
-    print(f"BattLab {__version__} · 环境自检")
+    print(f"笔记本续航仿真测试 {__version__} · 环境自检")
     print(LINE)
     print(f"  操作系统     {platform.system()} {platform.release()}")
     print(f"  Python       {platform.python_version()}")
@@ -710,7 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
     h = _cmd_hint()
     parser = argparse.ArgumentParser(
         prog="battlab",
-        description=f"BattLab {__version__} — 笔记本电池健康与续航测试工具",
+        description=f"笔记本续航仿真测试 {__version__} — 笔记本电池健康与续航测试工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
@@ -723,7 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"  {h} demo                     用模拟数据预览报告\n"
         ),
     )
-    parser.add_argument("--version", action="version", version=f"BattLab {__version__}")
+    parser.add_argument("--version", action="version", version=f"笔记本续航仿真测试 {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # info
@@ -801,7 +801,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 _MENU = """
-  BattLab · 笔记本电池健康与续航测试
+  笔记本续航仿真测试
   ──────────────────────────────────────────────
    1  查看电池信息（健康度 / 容量 / 状态）
    2  实时监控电量与功耗
@@ -836,7 +836,7 @@ def interactive_menu() -> int:
         build_parser().print_help()
         return 0
 
-    _set_console_title("BattLab - 笔记本电池健康与续航测试")
+    _set_console_title("笔记本续航仿真测试")
     while True:
         print(_MENU)
         try:

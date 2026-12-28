@@ -149,7 +149,7 @@ class TestReport(unittest.TestCase):
         summary = analyze(readings, meta)
         html = render_report(summary, meta, readings)
         for needle in ("电量曲线", "放电功率", "分段耗时", "电池信息", "续航估算口径",
-                       "预计续航", "BattLab", "<svg"):
+                       "预计续航", "笔记本续航仿真测试", "<svg"):
             self.assertIn(needle, html)
         self.assertNotIn("NaN", html)
         self.assertNotIn(">nan<", html)

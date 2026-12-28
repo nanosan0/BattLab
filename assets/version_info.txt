@@ -15,12 +15,12 @@ VSVersionInfo(
       StringTable(
         '080404b0',
         [StringStruct('CompanyName', 'BattLab'),
-        StringStruct('FileDescription', 'BattLab - 笔记本电池健康与续航测试'),
+        StringStruct('FileDescription', '笔记本续航仿真测试'),
         StringStruct('FileVersion', '1.10.0'),
         StringStruct('InternalName', 'battlab'),
         StringStruct('LegalCopyright', 'MIT License'),
         StringStruct('OriginalFilename', 'battlab.exe'),
-        StringStruct('ProductName', 'BattLab'),
+        StringStruct('ProductName', '笔记本续航仿真测试'),
         StringStruct('ProductVersion', '1.10.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

@@ -41,7 +41,7 @@ from .scenario import (
 )
 from .util import fmt_duration
 
-APP_TITLE = "BattLab · 笔记本电池健康与续航测试"
+APP_TITLE = "笔记本续航仿真测试"
 
 
 # --------------------------------------------------------------------------
