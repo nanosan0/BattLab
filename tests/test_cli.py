@@ -19,6 +19,31 @@ from battlab.readings import Reading
 _BRIGHT_PATCHES = []
 
 
+class FakeRealLoad:
+    """假真实负载：不启动 Office / Edge / 视频窗口，只记录 start/stop。"""
+
+    def __init__(self, kind="net", **kw):
+        self.kind = kind
+        self.error = None
+        self.detail = f"假 {kind} 负载运行中"
+        self.started = False
+        self.stopped = False
+        self.active = False
+
+    def start(self):
+        self.started = True
+        self.active = True
+        return self
+
+    def stop(self):
+        self.stopped = True
+        self.active = False
+
+
+def _fake_real_load(kind, **kw):
+    return FakeRealLoad(kind)
+
+
 def setUpModule():
     for target, ret in (
         ("battlab.monitor.set_brightness_keep", (False, "测试环境跳过亮度控制", None)),
@@ -26,6 +51,11 @@ def setUpModule():
         ("battlab.monitor.get_brightness", None),
     ):
         p = mock.patch(target, return_value=ret)
+        p.start()
+        _BRIGHT_PATCHES.append(p)
+    # 不真正启动真实应用负载（浏览器 / Office / 视频 / 网络）
+    for target in ("battlab.cli.make_real_load", "battlab.scenario.make_real_load"):
+        p = mock.patch(target, side_effect=_fake_real_load)
         p.start()
         _BRIGHT_PATCHES.append(p)
 
@@ -95,7 +125,7 @@ class TestTestFlow(unittest.TestCase):
         fake = FakeProvider()
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: fake):
-                code, out = _run(["test", "--profile", "idle", "-i", "0.01",
+                code, out = _run(["test", "--profile", "real_net", "-i", "0.01",
                                   "--stop-at", "90", "--out", tmp, "--name", "集成测试"])
             self.assertEqual(code, 0)
             dirs = [p for p in Path(tmp).iterdir() if p.is_dir()]
@@ -124,7 +154,7 @@ class TestTestFlow(unittest.TestCase):
         fake = FakeProvider(start=8.0, step=2.0)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: fake):
-                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                code, out = _run(["test", "--profile", "real_net", "-i", "0.02", "--stop-at", "5",
                                   "--no-low-batt-stop", "--out", tmp])
             self.assertEqual(code, 0, out)
             self.assertIn("低电量自动停止已关闭", out)
@@ -139,7 +169,7 @@ class TestTestFlow(unittest.TestCase):
         fake = FakeProvider(start=8.0, step=2.0)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: fake):
-                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                code, out = _run(["test", "--profile", "real_net", "-i", "0.02", "--stop-at", "5",
                                   "--no-keep-awake", "--out", tmp])
             self.assertEqual(code, 0, out)
             self.assertIn("已关闭阻止睡眠 / 黑屏", out)
@@ -154,7 +184,7 @@ class TestTestFlow(unittest.TestCase):
                     mock.patch("battlab.monitor.set_brightness_keep",
                                return_value=(True, "已设置亮度", 50)), \
                     mock.patch("battlab.monitor.set_brightness", return_value=(True, "已设置亮度")):
-                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                code, out = _run(["test", "--profile", "real_net", "-i", "0.02", "--stop-at", "5",
                                   "--out", tmp])
             self.assertEqual(code, 0, out)
             self.assertIn("屏幕亮度已固定为 80%", out)
@@ -167,7 +197,7 @@ class TestTestFlow(unittest.TestCase):
         fake = FakeProvider(start=8.0, step=2.0)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: fake):
-                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                code, out = _run(["test", "--profile", "real_net", "-i", "0.02", "--stop-at", "5",
                                   "--no-fix-brightness", "--out", tmp])
             self.assertEqual(code, 0, out)
             self.assertIn("亮度固定   已关闭", out)
@@ -180,14 +210,14 @@ class TestTestFlow(unittest.TestCase):
         fake = FakeProvider(ac=True)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: fake):
-                code, out = _run(["test", "--profile", "idle", "--out", tmp])
+                code, out = _run(["test", "--profile", "real_net", "--out", tmp])
         self.assertEqual(code, 2)
         self.assertIn("电源", out)
 
     def test_rejects_without_battery(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
-                code, out = _run(["test", "--profile", "idle", "--out", tmp])
+                code, out = _run(["test", "--profile", "real_net", "--out", tmp])
         self.assertEqual(code, 2)
         self.assertIn("未检测到电池", out)
         self.assertIn("--virtual-battery", out)
@@ -198,9 +228,9 @@ class TestTestFlow(unittest.TestCase):
             from battlab.providers import VirtualBattery
             with mock.patch.object(VirtualBattery, "SPEED", 800.0), \
                     mock.patch.object(cli, "create_provider", lambda: NoBatteryProvider()):
-                code, out = _run(["test", "--profile", "office", "--virtual-battery",
+                code, out = _run(["test", "--profile", "real_office", "--virtual-battery",
                                   "-i", "0.1",
-                                  "--stop-at", "80", "--out", tmp, "--gfx", "off",
+                                  "--stop-at", "80", "--out", tmp,
                                   "--name", "虚拟电池集成测试"])
             self.assertEqual(code, 0, out)
             self.assertIn("虚拟电池", out)
@@ -210,8 +240,8 @@ class TestTestFlow(unittest.TestCase):
             rd = dirs[0]
             meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
             self.assertTrue(meta["simulated"])
-            self.assertEqual(meta["gfx"], "off")
-            self.assertIn("图形负载", out)
+            self.assertEqual(meta["gfx"], "real")
+            self.assertIn("真实负载", out)
             html = (rd / "report.html").read_text(encoding="utf-8")
             self.assertIn("虚拟电池（模拟数据）", html)
             self.assertIn("虚拟电池集成测试", html)
@@ -233,32 +263,33 @@ class TestTestFlow(unittest.TestCase):
         fake = FakeProvider(start=50.0)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: fake):
-                code, out = _run(["test", "--profile", "idle", "--out", tmp, "--min-start", "90"])
+                code, out = _run(["test", "--profile", "real_net", "--out", tmp, "--min-start", "90"])
         self.assertEqual(code, 2)
         self.assertIn("低于", out)
 
 
-class TestSimCLI(unittest.TestCase):
-    def test_sim_profile_flow(self):
+class TestMixedCLI(unittest.TestCase):
+    def test_real_mixed_profile_flow(self):
         fake = FakeProvider()
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(cli, "create_provider", lambda: fake):
-                code, out = _run(["test", "--profile", "sim", "--sim-minutes", "0.04", "-i", "1",
-                                  "--stop-at", "92", "--gfx", "off", "--out", tmp])
+                code, out = _run(["test", "--profile", "real", "--round-minutes", "0.04", "-i", "1",
+                                  "--stop-at", "92", "--out", tmp])
             self.assertEqual(code, 0, out)
-            self.assertIn("仿真", out)
+            self.assertIn("真实应用", out)
             self.assertIn("场景轮换", out)
-            self.assertIn("仿真场景统计", out)
+            self.assertIn("真实场景统计", out)
             d = [p for p in Path(tmp).iterdir() if p.is_dir()][0]
             for name in ("rounds.csv", "meta.json", "summary.json", "report.html"):
                 self.assertTrue((d / name).exists(), name)
             meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-            self.assertEqual(meta["gfx"], "scenario")
+            self.assertEqual(meta["gfx"], "real")
+            self.assertEqual(meta["sim"]["mode"], "real")
             self.assertEqual(len(meta["sim"]["schedule"]), 4)
             summary = json.loads((d / "summary.json").read_text(encoding="utf-8"))
             self.assertGreaterEqual(len(summary["scenarios"]), 2)
             html = (d / "report.html").read_text(encoding="utf-8")
-            self.assertIn("仿真场景统计", html)
+            self.assertIn("真实场景统计", html)
             self.assertIn("办公生产力", html)
 
 

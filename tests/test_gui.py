@@ -2,7 +2,6 @@
 
 不启动浏览器窗口：用假数据源直接验证后端逻辑。
 """
-import functools
 import json
 import sys
 import tempfile
@@ -20,11 +19,35 @@ if str(ROOT) not in sys.path:
 
 from battlab import gui
 from battlab.readings import Reading
-from battlab.scenario import ScenarioLoad
 
 # 单元测试不真正调用 WMI / PowerShell 改屏幕亮度（默认开启亮度固定会触发）：
 # 模块级统一替换为“设备不支持”，需要验证成功路径的用例在测试内再 mock 覆盖。
 _BRIGHT_PATCHES = []
+
+
+class FakeRealLoad:
+    """假真实负载：不启动浏览器 / Office / 视频 / 网络，只记录 start/stop。"""
+
+    def __init__(self, kind="net", **kw):
+        self.kind = kind
+        self.error = None
+        self.detail = f"假 {kind} 负载运行中"
+        self.started = False
+        self.stopped = False
+        self.active = False
+
+    def start(self):
+        self.started = True
+        self.active = True
+        return self
+
+    def stop(self):
+        self.stopped = True
+        self.active = False
+
+
+def _fake_real_load(kind, **kw):
+    return FakeRealLoad(kind)
 
 
 def setUpModule():
@@ -34,6 +57,11 @@ def setUpModule():
         ("battlab.monitor.get_brightness", None),
     ):
         p = mock.patch(target, return_value=ret)
+        p.start()
+        _BRIGHT_PATCHES.append(p)
+    # 不真正启动真实应用负载（浏览器 / Office / 视频 / 网络）
+    for target in ("battlab.gui.make_real_load", "battlab.scenario.make_real_load"):
+        p = mock.patch(target, side_effect=_fake_real_load)
         p.start()
         _BRIGHT_PATCHES.append(p)
 
@@ -119,20 +147,20 @@ class TestLive(unittest.TestCase):
 class TestTestFlow(unittest.TestCase):
     def test_rejects_without_battery(self):
         api = make_api(NoBatteryProvider())
-        r = api.test_start({"profile": "idle"})
+        r = api.test_start({"profile": "real_net"})
         self.assertFalse(r["ok"])
         self.assertIn("未检测到电池", r["error"])
 
     def test_rejects_when_ac_online(self):
         api = make_api(FakeProvider(ac=True))
-        r = api.test_start({"profile": "idle"})
+        r = api.test_start({"profile": "real_net"})
         self.assertFalse(r["ok"])
         self.assertIn("电源", r["error"])
 
     def test_rejects_second_start_while_running(self):
         api = make_api(FakeProvider())
         api.test["status"] = "running"
-        r = api.test_start({"profile": "idle"})
+        r = api.test_start({"profile": "real_net"})
         self.assertFalse(r["ok"])
         self.assertIn("正在进行", r["error"])
 
@@ -141,7 +169,7 @@ class TestTestFlow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 1, "stop_at": 95,
+                r = api.test_start({"profile": "real_net", "interval": 1, "stop_at": 95,
                                     "name": "GUI 测试", "note": "单元测试"})
                 self.assertTrue(r["ok"], r)
                 th = api.test["thread"]
@@ -169,11 +197,12 @@ class TestTestFlow(unittest.TestCase):
                 self.assertTrue(detail["summary"]["ok"])
                 self.assertEqual(detail["meta"]["note"], "单元测试")
 
-                # idle 场景默认关闭图形负载：日志与 meta 都有记录
-                self.assertTrue(any("图形负载：关闭" in ln for ln in api.test["log"]))
+                # 真实负载：日志与 meta 都有记录
+                self.assertTrue(any("真实负载：" in ln for ln in api.test["log"]))
                 meta_file = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
-                self.assertEqual(meta_file["gfx"], "off")
-                self.assertIn("关闭", meta_file["gfx_desc"])
+                self.assertEqual(meta_file["mode"], "real")
+                self.assertEqual(meta_file["gfx"], "real")
+                self.assertIn("真实", meta_file["gfx_desc"])
 
                 # 再测一次：重置回空闲（日志一并清空）
                 self.assertEqual(api.test_reset()["ok"], True)
@@ -185,7 +214,7 @@ class TestTestFlow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 1})
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 1})
                 self.assertTrue(r["ok"])
                 time.sleep(0.08)
                 api.test_stop()
@@ -196,14 +225,14 @@ class TestTestFlow(unittest.TestCase):
 
 class TestLowBatteryStop(unittest.TestCase):
     def test_normalize_low_battery_stop(self):
-        c = gui.GuiApi._normalize_config({"profile": "idle", "stop_at": 10})
+        c = gui.GuiApi._normalize_config({"profile": "real_net", "stop_at": 10})
         self.assertTrue(c["low_batt_stop"])
-        for prof in ("sim", "real", "real_web", "office"):
+        for prof in ("real", "real_video", "real_web", "real_office", "real_net"):
             c = gui.GuiApi._normalize_config({"profile": prof, "low_batt_stop": False})
             self.assertIs(c["low_batt_stop"], False, prof)
-        c = gui.GuiApi._normalize_config({"profile": "office", "low_batt_stop": "false"})
+        c = gui.GuiApi._normalize_config({"profile": "real", "low_batt_stop": "false"})
         self.assertIs(c["low_batt_stop"], False)
-        c = gui.GuiApi._normalize_config({"profile": "office", "low_batt_stop": "1"})
+        c = gui.GuiApi._normalize_config({"profile": "real", "low_batt_stop": "1"})
         self.assertIs(c["low_batt_stop"], True)
 
     def test_disabled_runs_until_empty(self):
@@ -211,7 +240,7 @@ class TestLowBatteryStop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5,
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 5,
                                     "low_batt_stop": False, "name": "关闭低电量停止"})
                 self.assertTrue(r["ok"], r)
                 api.test["thread"].join(timeout=15)
@@ -232,7 +261,7 @@ class TestLowBatteryStop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 5})
                 self.assertTrue(r["ok"], r)
                 api.test["thread"].join(timeout=15)
                 res = api.test["result"]
@@ -273,14 +302,14 @@ class TestKeepAwakeConfig(unittest.TestCase):
             self.assertEqual(calls, [0x80000001, 0x80000000])
 
     def test_normalize_keep_awake(self):
-        for prof in ("sim", "real", "real_web", "office"):
+        for prof in ("real", "real_video", "real_web", "real_office", "real_net"):
             c = gui.GuiApi._normalize_config({"profile": prof})
             self.assertIs(c["keep_awake"], True, prof)
             c = gui.GuiApi._normalize_config({"profile": prof, "keep_awake": False})
             self.assertIs(c["keep_awake"], False, prof)
-        c = gui.GuiApi._normalize_config({"profile": "office", "keep_awake": "false"})
+        c = gui.GuiApi._normalize_config({"profile": "real", "keep_awake": "false"})
         self.assertIs(c["keep_awake"], False)
-        c = gui.GuiApi._normalize_config({"profile": "office", "keep_awake": "1"})
+        c = gui.GuiApi._normalize_config({"profile": "real", "keep_awake": "1"})
         self.assertIs(c["keep_awake"], True)
 
     def test_disabled_logged_and_meta(self):
@@ -288,7 +317,7 @@ class TestKeepAwakeConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5,
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 5,
                                     "keep_awake": False})
                 self.assertTrue(r["ok"], r)
                 api.test["thread"].join(timeout=15)
@@ -303,7 +332,7 @@ class TestKeepAwakeConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 5})
                 self.assertTrue(r["ok"], r)
                 api.test["thread"].join(timeout=15)
                 self.assertIs(api.live()["test"]["keep_awake"], True)
@@ -315,7 +344,7 @@ class TestKeepAwakeConfig(unittest.TestCase):
 
 class TestBrightnessConfig(unittest.TestCase):
     def test_normalize_brightness(self):
-        for prof in ("sim", "real", "real_web", "office"):
+        for prof in ("real", "real_video", "real_web", "real_office", "real_net"):
             c = gui.GuiApi._normalize_config({"profile": prof})
             self.assertIs(c["fix_brightness"], True, prof)
             self.assertEqual(c["brightness"], 80, prof)
@@ -323,13 +352,13 @@ class TestBrightnessConfig(unittest.TestCase):
                 {"profile": prof, "fix_brightness": False, "brightness": 55})
             self.assertIs(c["fix_brightness"], False, prof)
             self.assertEqual(c["brightness"], 55, prof)
-        c = gui.GuiApi._normalize_config({"profile": "office", "fix_brightness": "false"})
+        c = gui.GuiApi._normalize_config({"profile": "real", "fix_brightness": "false"})
         self.assertIs(c["fix_brightness"], False)
-        c = gui.GuiApi._normalize_config({"profile": "office", "brightness": 150})
+        c = gui.GuiApi._normalize_config({"profile": "real", "brightness": 150})
         self.assertEqual(c["brightness"], 100)
-        c = gui.GuiApi._normalize_config({"profile": "office", "brightness": -5})
+        c = gui.GuiApi._normalize_config({"profile": "real", "brightness": -5})
         self.assertEqual(c["brightness"], 0)
-        c = gui.GuiApi._normalize_config({"profile": "office", "brightness": "abc"})
+        c = gui.GuiApi._normalize_config({"profile": "real", "brightness": "abc"})
         self.assertEqual(c["brightness"], 80)
 
     def test_brightness_lock_disabled(self):
@@ -378,7 +407,7 @@ class TestBrightnessConfig(unittest.TestCase):
                                return_value=(True, "已设置亮度", 55)), \
                     mock.patch("battlab.monitor.set_brightness", return_value=(True, "已设置亮度")):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 5})
                 self.assertTrue(r["ok"], r)
                 api.test["thread"].join(timeout=15)
                 t = api.live()["test"]
@@ -396,7 +425,7 @@ class TestBrightnessConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5,
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 5,
                                     "fix_brightness": False})
                 self.assertTrue(r["ok"], r)
                 api.test["thread"].join(timeout=15)
@@ -415,7 +444,7 @@ class TestBrightnessConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                r = api.test_start({"profile": "real_net", "interval": 0.02, "stop_at": 5})
                 self.assertTrue(r["ok"], r)
                 api.test["thread"].join(timeout=15)
                 self.assertEqual(api.test["status"], "done")
@@ -496,7 +525,7 @@ class TestVirtualBatteryMode(unittest.TestCase):
 
     def test_no_battery_error_mentions_option(self):
         api = make_api(NoBatteryProvider())
-        r = api.test_start({"profile": "idle"})
+        r = api.test_start({"profile": "real_net"})
         self.assertFalse(r["ok"])
         self.assertIn("未检测到电池", r["error"])
         self.assertIn("跳过电池检测", r["error"])
@@ -507,7 +536,7 @@ class TestVirtualBatteryMode(unittest.TestCase):
                 api = make_api(NoBatteryProvider())
                 self.assertTrue(api.set_virtual_battery(True)["ok"])
                 api.provider.SPEED = 120.0        # 测试用加速：每秒真实时间少约 0.6% 电量
-                r = api.test_start({"profile": "idle", "interval": 1, "stop_at": 5})
+                r = api.test_start({"profile": "real_net", "interval": 1, "stop_at": 5})
                 self.assertTrue(r["ok"], r)
                 time.sleep(3.3)                   # 让测试线程采到 4 个点再手动停止
                 api.test_stop()
@@ -540,31 +569,34 @@ class TestVirtualBatteryMode(unittest.TestCase):
                 self.assertAlmostEqual(api.live()["battery"]["percent"], 100.0, places=0)
 
 
-class TestSimMode(unittest.TestCase):
-    def test_normalize_sim_config(self):
+class TestRealMixedMode(unittest.TestCase):
+    def test_normalize_real_mixed_config(self):
         api = make_api(NoBatteryProvider())
         norm = api._normalize_config
-        c = norm({"profile": "sim"})
-        self.assertEqual(c["profile"], "sim")
-        self.assertEqual(c["gfx"], "auto")
-        self.assertEqual(c["gfx_level"], "scenario")
+        c = norm({"profile": "real"})
+        self.assertEqual(c["profile"], "real")
+        self.assertEqual(c["mode"], "real")
+        self.assertEqual(c["gfx"], "real")
+        self.assertEqual(c["gfx_level"], "real")
         self.assertAlmostEqual(c["round_minutes"], 13.0)
         self.assertIn("办公生产力", c["sim_brief"])
         self.assertIn("随场景切换", c["gfx_desc"])
-        c2 = norm({"profile": "sim", "round_minutes": 0.5, "gfx": "off"})
-        self.assertAlmostEqual(c2["round_minutes"], 0.5)
-        self.assertEqual(c2["gfx_level"], "scenario")   # 仿真模式忽略手动 gfx
+        self.assertEqual(c["seg_minutes"], {"office": 5.0, "web": 5.0, "video": 5.0, "chat": 1.0})
+        # 旧的 gfx / round_minutes 字段不再影响真实场景
+        c2 = norm({"profile": "real", "gfx": "off", "round_minutes": 0.5})
+        self.assertEqual(c2["gfx"], "real")
+        self.assertEqual(c2["mode"], "real")
 
-    def test_sim_flow(self):
+    def test_real_mixed_flow(self):
         fake = FakeProvider(start=100.0, step=2.0)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                with mock.patch.object(gui, "ScenarioLoad", functools.partial(ScenarioLoad, enable_gfx=False)):
-                    r = api.test_start({"profile": "sim", "round_minutes": 0.04,
-                                        "interval": 1, "stop_at": 92})
-                    self.assertTrue(r["ok"], r)
-                    api.test["thread"].join(timeout=25)
+                r = api.test_start({"profile": "real",
+                                    "seg_minutes": {"office": 0.02, "web": 0.02, "video": 0.02, "chat": 0.02},
+                                    "interval": 1, "stop_at": 90})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=25)
 
                 self.assertEqual(api.test["status"], "done")
                 res = api.test["result"]
@@ -582,59 +614,66 @@ class TestSimMode(unittest.TestCase):
                 self.assertIn("web", keys)
 
                 meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
-                self.assertEqual(meta["gfx"], "scenario")
+                self.assertEqual(meta["mode"], "real")
+                self.assertEqual(meta["gfx"], "real")
                 self.assertIn("随场景切换", meta["gfx_desc"])
-                self.assertAlmostEqual(meta["sim"]["round_minutes"], 0.04)
-                self.assertGreaterEqual(meta["sim"]["rounds"], 1)
+                self.assertEqual(meta["sim"]["mode"], "real")
                 self.assertEqual(len(meta["sim"]["schedule"]), 4)
+                self.assertEqual(meta["sim"]["schedule"][1]["real"], "web")
 
                 rounds_csv = (run_dir / "rounds.csv").read_text(encoding="utf-8").strip().splitlines()
                 self.assertGreaterEqual(len(rounds_csv), 3)
                 self.assertIn("scenario", rounds_csv[0])
 
                 html = (run_dir / "report.html").read_text(encoding="utf-8")
-                self.assertIn("仿真场景统计", html)
+                self.assertIn("真实场景统计", html)
                 self.assertIn("办公生产力", html)
 
                 log = "\n".join(api.test["log"])
-                self.assertIn("仿真运行模式", log)
+                self.assertIn("真实应用混合场景", log)
                 self.assertIn("第 1 轮", log)
-                self.assertIn("图形负载", log)
+                self.assertIn("真实负载：假 office 负载运行中", log)
 
-                # 复位清空 sim 状态
+                # 复位清空场景进度
                 self.assertTrue(api.test_reset()["ok"])
                 self.assertIsNone(api.test["sim"])
 
-    def test_sim_state_visible_while_running(self):
+    def test_mixed_state_visible_while_running(self):
         fake = FakeProvider(start=100.0, step=0.01)   # 几乎不掉电，靠手动停
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
                 api = make_api(fake)
-                with mock.patch.object(gui, "ScenarioLoad", functools.partial(ScenarioLoad, enable_gfx=False)):
-                    r = api.test_start({"profile": "sim", "round_minutes": 0.05, "interval": 1, "stop_at": 5})
-                    self.assertTrue(r["ok"], r)
-                    time.sleep(1.4)
-                    sim = api.live()["test"]["sim"]
-                    self.assertIsNotNone(sim)
-                    self.assertIn("label", sim)
-                    self.assertEqual(sim["count"], 4)
-                    self.assertGreaterEqual(sim["index"], 1)
-                    api.test_stop()
-                    api.test["thread"].join(timeout=25)
-                    self.assertEqual(api.test["result"]["stop_status"], "interrupted")
+                r = api.test_start({"profile": "real",
+                                    "seg_minutes": {"office": 0.05, "web": 0.05, "video": 0.05, "chat": 0.05},
+                                    "interval": 1, "stop_at": 5})
+                self.assertTrue(r["ok"], r)
+                time.sleep(1.4)
+                state = api.live()["test"]["sim"]
+                self.assertIsNotNone(state)
+                self.assertIn("label", state)
+                self.assertEqual(state["count"], 4)
+                self.assertGreaterEqual(state["index"], 1)
+                self.assertEqual(state["mode"], "real")
+                self.assertIn("假 ", state["detail"])
+                api.test_stop()
+                api.test["thread"].join(timeout=25)
+                self.assertEqual(api.test["result"]["stop_status"], "interrupted")
 
 
-class TestGfxConfig(unittest.TestCase):
-    def test_normalize_gfx(self):
+class TestProfileFallback(unittest.TestCase):
+    def test_legacy_profiles_fall_back_to_real(self):
         api = make_api(NoBatteryProvider())
         norm = api._normalize_config
-        self.assertEqual(norm({"profile": "office"})["gfx"], "auto")
-        self.assertEqual(norm({"profile": "office"})["gfx_level"], "medium")
-        self.assertEqual(norm({"profile": "office", "gfx": "heavy"})["gfx_level"], "heavy")
-        self.assertEqual(norm({"profile": "heavy", "gfx": "off"})["gfx_level"], "off")
-        self.assertEqual(norm({"profile": "light", "gfx": "auto"})["gfx_level"], "light")
-        self.assertEqual(norm({"profile": "idle", "gfx": "bogus"})["gfx"], "auto")
-        self.assertIn("中度", norm({"profile": "office"})["gfx_desc"])
+        for legacy in ("office", "idle", "heavy", "light", "custom", "sim"):
+            c = norm({"profile": legacy})
+            self.assertEqual(c["profile"], "real", legacy)
+            self.assertEqual(c["mode"], "real", legacy)
+            self.assertEqual(c["gfx"], "real", legacy)
+            self.assertIn("随场景切换", c["gfx_desc"], legacy)
+        c = norm({"profile": "real_net", "gfx": "bogus"})
+        self.assertEqual(c["profile"], "real_net")
+        self.assertEqual(c["gfx"], "real")
+        self.assertEqual(c["real_kind"], "net")
 
 
 class TestMonitor(unittest.TestCase):

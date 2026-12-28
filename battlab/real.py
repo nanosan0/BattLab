@@ -86,7 +86,7 @@ REAL_PROFILES: Dict[str, Dict[str, Any]] = {
     "real": {
         "label": "真实应用 · 混合日常",
         "desc": "按轮次轮换真实应用：办公（Office 自动化）→ 网页（B 站主页滑动浏览）→ 视频（B 站浏览器播放）→ 社交 / 会议（真实网络流量）；"
-                "不可用项自动降级为合成负载",
+                "只使用真实应用负载，任一项不可用时测试终止并提示",
         "kind": None,
     },
     "real_video": {"label": "真实视频 · 浏览器播放", "desc": REAL_INFO["video"]["desc"], "kind": "video"},

@@ -28,7 +28,6 @@ from PyQt6.QtWidgets import (
 
 from . import __version__
 from .cpu_power import CpuPower
-from .gfx import PROFILE_GFX, gfx_desc, resolve_level
 from .gpu import GpuUsage
 from .gui import GuiApi, _res_path
 from .monitor import get_brightness
@@ -37,7 +36,7 @@ from .real import REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, 
 from .real_web import DEFAULT_HOME_URL, DEFAULT_VIDEO_URL
 from .scenario import (
     DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, DEFAULT_SEGMENT_MINUTES_MAP,
-    SIM_PROFILE, real_scenario_brief, scenario_brief,
+    real_scenario_brief,
 )
 from .util import CHART_MAX_SPAN, CHART_MIN_SPAN, clamp_view, fit_range, window_points, zoom_window
 
@@ -60,7 +59,7 @@ PROFILES = [
     ("real", "真实应用 · 混合日常（Office / 浏览器 / 视频 / 网络）"),
 ]
 PROFILE_DESC = {
-    "real": "真实混合场景（按轮次切换，不可用项自动降级）：办公（Office 自动化）→ 网页（自定义网址）→ "
+    "real": "真实混合场景（按轮次切换，任一项不可用时测试终止并提示）：办公（Office 自动化）→ 网页（自定义网址）→ "
             "视频（自定义视频）→ 网络（真实流量）。",
     "real_video": f"{REAL_INFO['video']['desc']}。{REAL_INFO['video']['hint']}。",
     "real_web": f"{REAL_INFO['web']['desc']}。{REAL_INFO['web']['hint']}。",
@@ -1134,7 +1133,7 @@ class MainWindow(QMainWindow):
             self.chk_virtual.setChecked(True)
             self.chk_virtual.blockSignals(False)
             self._sync_virtual_label()
-        self._sync_gfx_hint()
+        self._sync_scenario_hint()
         self._sync_low_stop_ui()
 
         self.timer = QTimer(self)
@@ -1196,7 +1195,7 @@ class MainWindow(QMainWindow):
         self._refresh_accents()
         try:
             self._sync_low_stop_ui()
-            self._sync_gfx_hint()
+            self._sync_scenario_hint()
             self._sync_virtual_label()
             self._tick()
         except Exception:
@@ -1314,7 +1313,6 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(4)
         grid.addWidget(_lbl("停止电量阈值", "field"), 0, 0)
         grid.addWidget(_lbl("采样间隔", "field"), 0, 1)
-        grid.addWidget(_lbl("图形负载", "field"), 0, 2)
         self.cb_stop = QComboBox()
         for val in (5, 10, 20, 30):
             self.cb_stop.addItem(f"{val}%", val)
@@ -1322,22 +1320,8 @@ class MainWindow(QMainWindow):
         for val in (2, 5, 10):
             self.cb_interval.addItem(f"{val} 秒", val)
         self.cb_interval.setCurrentIndex(1)
-        self.cb_gfx = QComboBox()
-        self.cb_gfx.addItem("自动", "auto")
-        self.cb_gfx.addItem("关闭", "off")
-        self.cb_gfx.addItem("轻度", "light")
-        self.cb_gfx.addItem("中度", "medium")
-        self.cb_gfx.addItem("重度", "heavy")
-        self.cb_gfx.setToolTip(
-            "图形 / GPU 负载（OpenGL 离屏渲染，模拟日常图形场景）：\n"
-            "  自动：随测试场景（空闲→关闭、轻度→轻度、办公→中度、重度→重度）\n"
-            "  关闭：只施加 CPU 负载\n"
-            "  轻度：文档 / 网页浏览  · 中度：办公 / 视频播放  · 重度：3D 渲染 / 游戏"
-        )
-        self.cb_gfx.currentIndexChanged.connect(self._on_gfx_changed)
         grid.addWidget(self.cb_stop, 1, 0)
         grid.addWidget(self.cb_interval, 1, 1)
-        grid.addWidget(self.cb_gfx, 1, 2)
         v.addLayout(grid)
 
         self.chk_keep_awake = QCheckBox("测试中阻止睡眠和黑屏")
@@ -1386,9 +1370,9 @@ class MainWindow(QMainWindow):
         row_low.addStretch(1)
         v.addLayout(row_low)
 
-        self.lbl_gfx = _lbl("", "hint")
-        self.lbl_gfx.setWordWrap(True)
-        v.addWidget(self.lbl_gfx)
+        self.lbl_scenario = _lbl("", "hint")
+        self.lbl_scenario.setWordWrap(True)
+        v.addWidget(self.lbl_scenario)
 
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -1656,10 +1640,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.lbl_desc.setText(desc)
-        self._sync_gfx_hint()
-
-    def _on_gfx_changed(self, _idx: int) -> None:
-        self._sync_gfx_hint()
+        self._sync_scenario_hint()
 
     def _on_low_stop_toggled(self, _on: bool) -> None:
         self._sync_low_stop_ui()
@@ -1675,46 +1656,16 @@ class MainWindow(QMainWindow):
             self.lbl_low_stop.setText("关闭：测到手动停止 / 电量耗尽")
             self.lbl_low_stop.setStyleSheet(f"color: {_acc('orange')}; font-size: 11px;")
 
-    def _sync_gfx_hint(self) -> None:
-        """根据场景 + 图形负载下拉更新提示文字。"""
-        key = self.cb_profile.currentData() or "office"
-        if key == SIM_PROFILE:
-            # 仿真运行：图形负载随场景自动切换，手动下拉禁用
-            self.cb_gfx.blockSignals(True)
-            self.cb_gfx.setCurrentIndex(0)
-            self.cb_gfx.blockSignals(False)
-            self.cb_gfx.setEnabled(False)
-            self.lbl_gfx.setText(
-                f"仿真场景轮换：{scenario_brief(DEFAULT_ROUND_MINUTES)}"
-                " · CPU 与图形负载随场景自动切换"
-            )
-            self.lbl_gfx.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
-            return
-        if key in REAL_PROFILES:
-            # 真实应用负载：不叠加合成的图形 / CPU 负载，下拉禁用
-            self.cb_gfx.blockSignals(True)
-            self.cb_gfx.setCurrentIndex(0)
-            self.cb_gfx.blockSignals(False)
-            self.cb_gfx.setEnabled(False)
-            if key == REAL_PROFILE:
-                text = (f"真实场景轮换：{real_scenario_brief(DEFAULT_ROUND_MINUTES)}"
-                        " · 不叠加合成 CPU / 图形负载")
-            else:
-                kind = REAL_SINGLE_PROFILES.get(key, "")
-                text = f"真实负载：{REAL_INFO.get(kind, {}).get('desc', '')}"
-            self.lbl_gfx.setText(text)
-            self.lbl_gfx.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
-            return
-        self.cb_gfx.setEnabled(True)
-        choice = self.cb_gfx.currentData() or "auto"
-        level = resolve_level(choice, key)
-        if level == "off":
-            self.lbl_gfx.setText("图形负载：关闭（只施加 CPU 负载）")
-            self.lbl_gfx.setStyleSheet("")
+    def _sync_scenario_hint(self) -> None:
+        """根据测试场景更新场景提示文字。"""
+        key = self.cb_profile.currentData() or REAL_PROFILE
+        if key == REAL_PROFILE:
+            text = f"真实场景轮换：{real_scenario_brief(DEFAULT_ROUND_MINUTES)}"
         else:
-            prefix = "自动 → " if choice == "auto" else ""
-            self.lbl_gfx.setText(f"图形负载：{prefix}{gfx_desc(level)}")
-            self.lbl_gfx.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
+            kind = REAL_SINGLE_PROFILES.get(key, "")
+            text = f"真实负载：{REAL_INFO.get(kind, {}).get('desc', '')}"
+        self.lbl_scenario.setText(text)
+        self.lbl_scenario.setStyleSheet(f"color: {_acc('cyan')}; font-size: 11px;")
 
     def _on_virtual_toggled(self, on: bool) -> None:
         r = self.api.set_virtual_battery(on)
@@ -1757,7 +1708,6 @@ class MainWindow(QMainWindow):
         seg_minutes = {k: float(sp.value()) for k, sp in self._seg_spins.items()}
         cfg = {
             "profile": self.cb_profile.currentData() or "real",
-            "gfx": self.cb_gfx.currentData() or "auto",
             "stop_at": float(self.cb_stop.currentData() or 5),
             "low_batt_stop": self.chk_low_stop.isChecked(),
             "keep_awake": self.chk_keep_awake.isChecked(),
@@ -2095,7 +2045,7 @@ def main(api: Optional[GuiApi] = None) -> int:
         api.set_virtual_battery(True)     # 开发 / 自检：强制虚拟电池模式
     api.start_poller()
     win = MainWindow(api)
-    pre = os.environ.get("BATTLAB_UI_PROFILE")   # 开发 / 自检：预选测试场景（如 sim）
+    pre = os.environ.get("BATTLAB_UI_PROFILE")   # 开发 / 自检：预选测试场景（如 real）
     if pre:
         idx = win.cb_profile.findData(pre)
         if idx >= 0:

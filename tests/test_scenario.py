@@ -1,4 +1,4 @@
-"""仿真运行模式单元测试：场景调度 / 轮换 / 记录与统计（不依赖 GPU 与真实电池）。"""
+"""真实应用混合场景单元测试：场景调度 / 记录与统计（不依赖真实负载与真实电池）。"""
 import sys
 import tempfile
 import unittest
@@ -10,58 +10,39 @@ if str(ROOT) not in sys.path:
 
 from battlab.readings import Reading
 from battlab.scenario import (
-    DEFAULT_ROUND_MINUTES, ScenarioLoad, ScenarioTracker, scenario_brief, segment_line, sim_segments,
+    DEFAULT_ROUND_MINUTES, ScenarioTracker, real_scenario_brief, real_segments,
 )
 
 
-class TestSimSchedule(unittest.TestCase):
+class TestRealSchedule(unittest.TestCase):
     def test_default_schedule(self):
         self.assertEqual(DEFAULT_ROUND_MINUTES, 13.0)
-        segs = sim_segments()
+        segs = real_segments()
         self.assertEqual([s["key"] for s in segs], ["office", "web", "video", "chat"])
         self.assertEqual([s["label"] for s in segs],
                          ["办公生产力", "网页浏览", "视频播放", "社交 / 会议"])
+        self.assertEqual([s["real"] for s in segs], ["office", "web", "video", "net"])
         self.assertAlmostEqual(sum(s["seconds"] for s in segs), 780.0, places=1)
         self.assertAlmostEqual(sum(s["minutes"] for s in segs), 13.0, places=2)
-        self.assertEqual([s["gfx"] for s in segs], ["medium", "light", "heavy", "medium"])
-        self.assertEqual(segs[0]["cpu"]["profile"], "office")
-        self.assertEqual(segs[1]["cpu"]["profile"], "light")
-        self.assertEqual(segs[2]["cpu"]["profile"], "custom")
-        self.assertEqual(segs[2]["cpu"]["threads"], 1)
+
+    def test_minutes_map(self):
+        segs = real_segments(13, {"office": 5, "web": 5, "video": 5, "chat": 1})
+        self.assertEqual([s["minutes"] for s in segs], [5.0, 5.0, 5.0, 1.0])
+        self.assertEqual([s["real"] for s in segs], ["office", "web", "video", "net"])
 
     def test_scale_and_clamp(self):
-        segs = sim_segments(2.6)
+        segs = real_segments(2.6)
         self.assertAlmostEqual(sum(s["seconds"] for s in segs), 156.0, places=1)
-        tiny = sim_segments(0.0001)              # 过小会被钳制到下限
+        tiny = real_segments(0.0001)             # 过小会被钳制到下限
         self.assertGreater(min(s["seconds"] for s in tiny), 0.0)
-        big = sim_segments(99999)                # 过大被钳制到上限 240 分钟
+        big = real_segments(99999)               # 过大被钳制到上限 240 分钟
         self.assertAlmostEqual(sum(s["seconds"] for s in big), 240 * 60.0, places=0)
 
-    def test_brief_and_segment_line(self):
-        brief = scenario_brief(13)
+    def test_brief(self):
+        brief = real_scenario_brief(13)
         self.assertIn("每轮 13 分钟", brief)
-        self.assertIn("办公生产力 4 分", brief)
-        self.assertIn("社交 / 会议 2 分", brief)
-        line = segment_line(sim_segments()[2], 2, 3, 4)
-        self.assertIn("第 2 轮 · 3/4 视频播放", line)
-        self.assertIn("图形负载 重度", line)
-        self.assertIn("1 线程", line)
-
-
-class TestScenarioLoad(unittest.TestCase):
-    def test_cycle_and_rounds_without_gfx(self):
-        load = ScenarioLoad(round_minutes=1, enable_gfx=False)
-        s = load.start()
-        self.assertEqual((load.round, load.index, s["key"]), (1, 0, "office"))
-        self.assertFalse(load.gfx_active)
-        seen = [s["key"]]
-        for _ in range(4):
-            seen.append(load.next_segment()["key"])
-        self.assertEqual(seen, ["office", "web", "video", "chat", "office"])
-        self.assertEqual((load.round, load.index), (2, 0))
-        load.stop()
-        self.assertIsNone(load._cpu)
-        self.assertIsNone(load._gfx)
+        self.assertIn("办公生产力 4 分钟（Office）", brief)
+        self.assertIn("社交 / 会议 2 分钟（网络）", brief)
 
 
 class TestTracker(unittest.TestCase):
@@ -71,7 +52,7 @@ class TestTracker(unittest.TestCase):
                        discharging=True, ac_online=False)
 
     def test_records_csv_and_stats(self):
-        segs = sim_segments()
+        segs = real_segments()
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / "rounds.csv"
             tr = ScenarioTracker(csv_path)
@@ -108,7 +89,7 @@ class TestTracker(unittest.TestCase):
             self.assertAlmostEqual(st[1]["drop_percent"], 3.0, places=2)
 
     def test_stats_aggregate_same_scenario(self):
-        segs = sim_segments()
+        segs = real_segments()
         tr = ScenarioTracker(None)
         for i in range(2):   # 两轮里的办公生产力
             base = i * 200.0

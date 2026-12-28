@@ -410,7 +410,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
         notes.append("本报告由虚拟电池（模拟数据）生成：电量与功率为模型模拟值，不代表任何真实设备的电池表现。")
     if is_real:
         notes.append("本报告使用真实应用负载（浏览器视频 / 浏览器 / Office / 网络流量）：结果受软件版本、系统环境与网络状况影响，"
-                     "与合成负载的结果不完全可比。")
+                     "不同负载场景 / 版本之间的结果不完全可比。")
     if meta.get("low_batt_stop") is False:
         notes.append("本次测试未启用低电量自动停止：测试持续到手动停止 / 电量耗尽 / 最长时长。")
     notes.extend(summary.get("notes") or [])
@@ -424,7 +424,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
     note_text = meta.get("note")
     note_html = f'<div class="hint" style="margin-top:6px">备注：{esc(str(note_text))}</div>' if note_text else ""
 
-    # ------------------------------------------------------------ 仿真场景统计
+    # ------------------------------------------------------------ 场景统计
     scen_html = ""
     scen_list = summary.get("scenarios") or []
     sim_meta = meta.get("sim") or {}
@@ -440,7 +440,7 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
         sim_hint = str(sim_meta.get("brief") or "按轮次自动切换场景")
         if sim_meta.get("rounds"):
             sim_hint = f'共 {int(sim_meta["rounds"])} 轮 · {sim_hint}'
-        scen_title = "真实场景统计" if sim_meta.get("mode") == "real" else "仿真场景统计"
+        scen_title = "真实场景统计" if sim_meta.get("mode") == "real" else "场景统计"
         scen_html = (
             '<section class="card">'
             f'<h2>{scen_title} <span>按场景累计</span></h2>'

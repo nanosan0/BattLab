@@ -74,38 +74,6 @@ class FakeRealLoad:
         self.active = False
 
 
-class FakeCpu:
-    def __init__(self, *a, **kw):
-        self.started = False
-        self.stopped = False
-
-    def start(self):
-        self.started = True
-        return self
-
-    def stop(self):
-        self.stopped = True
-
-
-class FakeGfx:
-    def __init__(self, level="off"):
-        self.level = level
-        self.error = None
-        self.renderer = "FakeGL"
-        self._thread = None
-        self.started = False
-        self.stopped = False
-
-    def start(self):
-        self.started = True
-        self._thread = object()
-        return self
-
-    def stop(self):
-        self.stopped = True
-        self._thread = None
-
-
 class TestRealRegistry(unittest.TestCase):
     def test_kinds_and_info(self):
         self.assertEqual(REAL_KINDS, ("video", "web", "office", "net"))
@@ -190,37 +158,52 @@ class TestRealScenarioLoad(unittest.TestCase):
             self.assertTrue(created[-1].stopped)
             self.assertIsNone(load._real)
 
-    def test_fallback_to_synthetic(self):
+    def test_unavailable_marks_error_without_synthetic_fallback(self):
         def bad_factory(kind, **kw):
             return FakeRealLoad(kind, error="Office 未安装")
 
-        with mock.patch.object(scenario_mod, "make_real_load", bad_factory), \
-                mock.patch.object(scenario_mod, "LoadGenerator", FakeCpu), \
-                mock.patch.object(scenario_mod, "GraphicsLoad", FakeGfx):
+        with mock.patch.object(scenario_mod, "make_real_load", bad_factory):
             load = RealScenarioLoad(0.1)
             load.start()
-            self.assertEqual(load.segment_mode, "fallback")
-            self.assertIn("不可用", load.fallback_reason)
-            self.assertIn("降级", load.fallback_reason)
-            self.assertIn("合成降级负载", load.detail)
-            self.assertTrue(load.gfx_active)
-            self.assertTrue(load.active)
+            self.assertEqual(load.segment_mode, "unavailable")
+            self.assertIn("不可用", load.error)
+            self.assertIn("Office 未安装", load.error)
+            self.assertEqual(load.detail, "")
+            self.assertFalse(load.active)
+            self.assertIsNone(load._real)
+            self.assertFalse(hasattr(load, "_cpu"))
+            self.assertFalse(hasattr(load, "_gfx"))
             load.stop()
             self.assertIsNone(load._real)
-            self.assertIsNone(load._cpu)
-            self.assertIsNone(load._gfx)
 
-    def test_factory_exception_falls_back(self):
+    def test_factory_exception_marks_error(self):
         def boom(kind, **kw):
             raise RuntimeError("boom")
 
-        with mock.patch.object(scenario_mod, "make_real_load", boom), \
-                mock.patch.object(scenario_mod, "LoadGenerator", FakeCpu), \
-                mock.patch.object(scenario_mod, "GraphicsLoad", FakeGfx):
+        with mock.patch.object(scenario_mod, "make_real_load", boom):
             load = RealScenarioLoad(0.1)
             load.start()
-            self.assertEqual(load.segment_mode, "fallback")
-            self.assertIn("启动异常", load.fallback_reason)
+            self.assertEqual(load.segment_mode, "unavailable")
+            self.assertIn("启动异常", load.error)
+            self.assertIn("boom", load.error)
+            self.assertFalse(load.active)
+            load.stop()
+
+    def test_failure_mid_cycle_marks_error(self):
+        def factory(kind, **kw):
+            if kind == "web":
+                return FakeRealLoad(kind, error="未找到 Microsoft Edge")
+            return FakeRealLoad(kind)
+
+        with mock.patch.object(scenario_mod, "make_real_load", factory):
+            load = RealScenarioLoad(0.1)
+            load.start()
+            self.assertIsNone(load.error)
+            seg = load.next_segment()
+            self.assertEqual(seg["key"], "web")
+            self.assertEqual(load.segment_mode, "unavailable")
+            self.assertIn("未找到 Microsoft Edge", load.error)
+            self.assertFalse(load.active)
             load.stop()
 
 
@@ -440,6 +423,24 @@ class TestGuiRealFlow(unittest.TestCase):
                 html = (rd / "report.html").read_text(encoding="utf-8")
                 self.assertIn("真实场景统计", html)
 
+    def test_real_mixed_unavailable_reports_error(self):
+        from tests.test_gui import FakeProvider
+        bad = FakeRealLoad("office", error="Office 未安装")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)), \
+                    mock.patch.object(scenario_mod, "make_real_load", lambda kind, **kw: bad):
+                api = _mk_api(FakeProvider(start=100.0, step=2.0))
+                r = api.test_start({"profile": "real",
+                                    "seg_minutes": {"office": 0.02, "web": 0.02, "video": 0.02, "chat": 0.02},
+                                    "interval": 0.2, "stop_at": 96})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=10)
+                res = api.test["result"]
+                self.assertEqual(res["stop_status"], "error")
+                self.assertIn("真实负载不可用", res["stop_reason"])
+                self.assertIn("Office 未安装", res["stop_reason"])
+                self.assertTrue(any("真实负载不可用" in ln for ln in api.test["log"]))
+
 
 class TestCliReal(unittest.TestCase):
     @staticmethod
@@ -491,15 +492,31 @@ class TestCliReal(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with (mock.patch.object(cli, "create_provider", lambda: FakeProvider(step=0.5)),
                   mock.patch.object(scenario_mod, "make_real_load", factory)):
-                code, out = self._run(["test", "--profile", "real", "--sim-minutes", "0.02",
+                code, out = self._run(["test", "--profile", "real", "--round-minutes", "0.02",
                                        "-i", "0.1", "--stop-at", "90", "--out", tmp])
             self.assertEqual(code, 0, out[-800:])
             self.assertIn("真实应用", out)
+            self.assertIn("真实场景统计", out)
             d = sorted(Path(tmp).iterdir())[0]
             self.assertTrue((d / "rounds.csv").exists())
             meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["sim"]["mode"], "real")
             self.assertGreaterEqual(meta["sim"]["segments"], 2)
+
+    def test_real_mixed_cli_unavailable_aborts(self):
+        from tests.test_cli import FakeProvider
+
+        def bad_factory(kind, **kw):
+            return FakeRealLoad(kind, error="Office 未安装")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (mock.patch.object(cli, "create_provider", lambda: FakeProvider()),
+                  mock.patch.object(scenario_mod, "make_real_load", bad_factory)):
+                code, out = self._run(["test", "--profile", "real", "--round-minutes", "0.02",
+                                       "-i", "0.1", "--stop-at", "90", "--out", tmp])
+        self.assertEqual(code, 2)
+        self.assertIn("真实负载不可用", out)
+        self.assertIn("Office 未安装", out)
 
 
 if __name__ == "__main__":

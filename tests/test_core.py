@@ -4,7 +4,6 @@
 """
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -17,7 +16,6 @@ from battlab.demo import make_demo_readings
 from battlab.providers import VirtualBattery, create_provider
 from battlab.readings import Reading, read_csv, write_csv
 from battlab.report import line_chart, render_report, _nice_bounds
-from battlab.stress import LoadGenerator
 from battlab.util import fmt_duration, fmt_hm, fmt_hours, window_points, clamp_view, zoom_window, fit_range
 
 
@@ -171,79 +169,7 @@ class TestReport(unittest.TestCase):
         self.assertIn("&lt;script&gt;", html)
 
 
-class TestStress(unittest.TestCase):
-    def test_idle_no_threads(self):
-        gen = LoadGenerator("idle")
-        gen.start()
-        self.assertEqual(gen._workers, [])
-        gen.stop()
-
-    def test_heavy_starts_and_stops(self):
-        gen = LoadGenerator("heavy", threads=2, gfx="off")   # 单测不依赖 GPU
-        gen.start()
-        time.sleep(0.25)
-        gen.stop()
-        self.assertEqual(gen._workers, [])
-
-    def test_invalid_profile(self):
-        with self.assertRaises(ValueError):
-            LoadGenerator("nope")
-
-
-class TestGfx(unittest.TestCase):
-    def test_levels_and_resolution(self):
-        from battlab.gfx import GFX_ORDER, gfx_desc, resolve_level
-        self.assertEqual(GFX_ORDER, ["off", "light", "medium", "heavy"])
-        self.assertEqual(resolve_level(None, "office"), "medium")
-        self.assertEqual(resolve_level("auto", "heavy"), "heavy")
-        self.assertEqual(resolve_level("auto", "idle"), "off")
-        self.assertEqual(resolve_level("auto", "custom"), "off")
-        self.assertEqual(resolve_level("off", "office"), "off")
-        self.assertEqual(resolve_level("light", "heavy"), "light")
-        # 非法值退回档位默认
-        self.assertEqual(resolve_level("bogus", "office"), "medium")
-        self.assertIn("中度", gfx_desc("medium"))
-        self.assertIn("1600×900", gfx_desc("medium"))
-        self.assertEqual(gfx_desc("off"), "关闭（不加载图形负载）")
-
-    def test_load_generator_gfx_selection(self):
-        g = LoadGenerator("office")
-        self.assertEqual(g.gfx_level, "medium")
-        self.assertIsNotNone(g.gfx)
-        self.assertIsNone(g.gfx._thread)          # 未 start 时不起线程
-        self.assertIn("中度", g.gfx_desc)
-
-        g2 = LoadGenerator("office", gfx="off")
-        self.assertEqual(g2.gfx_level, "off")
-        self.assertIsNone(g2.gfx)
-
-        g3 = LoadGenerator("idle", gfx="light")   # idle 场景也可显式开图形负载
-        self.assertEqual(g3.gfx_level, "light")
-        self.assertIsNotNone(g3.gfx)
-
-        g4 = LoadGenerator("heavy")
-        self.assertEqual(g4.gfx_level, "heavy")
-
-    def test_graphics_load_start_stop_or_graceful(self):
-        """有 OpenGL 时应真正开跑；没有时 error 记录原因并优雅降级。"""
-        g = LoadGenerator("idle", gfx="light")
-        g.start()
-        try:
-            time.sleep(0.35)
-            gfx = g.gfx
-            self.assertIsNotNone(gfx)
-            if gfx.error:
-                self.assertFalse(g.gfx_active)
-                self.assertIsInstance(gfx.error, str)
-            else:
-                self.assertTrue(g.gfx_active)
-                self.assertGreater(gfx.frames, 0)
-                self.assertGreaterEqual(gfx.measured_fps, 0.0)
-        finally:
-            g.stop()
-        self.assertFalse(g.gfx_active)
-        self.assertIsNone(g.gfx._thread)
-
+class TestGpu(unittest.TestCase):
     def test_gpu_usage_reader(self):
         from battlab.gpu import GpuUsage
         g = GpuUsage()

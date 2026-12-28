@@ -26,23 +26,19 @@ from typing import Any, Dict, Optional
 from . import __version__
 from .analyzer import analyze
 from .demo import make_demo_readings
-from .gfx import GFX_LEVELS, gfx_desc, resolve_level
 from .monitor import BrightnessLock, KeepAwake, Recorder, host_summary, save_summary, write_meta
 from .providers import VirtualBattery, create_provider
 from .readings import read_csv, write_csv
 from .report import render_report
 from .real import (
-    REAL_INFO, REAL_LABEL, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, make_real_load,
+    REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, make_real_load,
 )
 from .real_web import DEFAULT_HOME_URL as DEFAULT_WEB_URL
 from .real_web import DEFAULT_VIDEO_URL
 from .scenario import (
     DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, DEFAULT_SEGMENT_MINUTES_MAP, REAL_SEGMENT_KEYS,
-    SIM_LABEL, SIM_PROFILE,
-    RealScenarioLoad, ScenarioLoad, ScenarioTracker, real_scenario_brief, real_segments,
-    real_segment_line, scenario_brief, segment_line, sim_segments,
+    RealScenarioLoad, ScenarioTracker, real_scenario_brief, real_segments, real_segment_line,
 )
-from .stress import PROFILES, LoadGenerator
 from .util import fmt_duration
 
 APP_TITLE = "BattLab · 笔记本电池健康与续航测试"
@@ -406,7 +402,7 @@ class GuiApi:
                 return default
             return max(lo, min(hi, x))
 
-        profile = str(config.get("profile") or "office")
+        profile = str(config.get("profile") or REAL_PROFILE)
         interval = clamp(config.get("interval"), 1, 60, 5)
         stop_at = clamp(config.get("stop_at"), 1, 95, 5)
         raw_low = config.get("low_batt_stop", True)
@@ -438,57 +434,11 @@ class GuiApi:
         for key in REAL_SEGMENT_KEYS:
             default_min = float(DEFAULT_SEGMENT_MINUTES_MAP.get(key, DEFAULT_SEGMENT_MINUTES))
             minutes_map[key] = clamp(seg_minutes.get(key), 0.05, 240, default_min)
-        if profile == SIM_PROFILE:
-            # 仿真运行：场景轮换，图形负载随场景自动切换（忽略手动 gfx）
-            rm = clamp(config.get("round_minutes"), 0.02, 240, DEFAULT_ROUND_MINUTES)
-            brief = scenario_brief(rm)
-            return {
-                "profile": SIM_PROFILE,
-                "profile_label": SIM_LABEL,
-                "mode": "sim",
-                "low_batt_stop": low_stop,
-                "keep_awake": keep_awake,
-                "fix_brightness": fix_brightness,
-                "brightness": brightness,
-                "round_minutes": rm,
-                "sim_brief": brief,
-                "gfx": "auto",
-                "gfx_level": "scenario",
-                "gfx_desc": f"随场景切换（{brief}）",
-                "interval": interval,
-                "stop_at": stop_at,
-                "max_hours": max_hours,
-                "name": name,
-                "note": note,
-            }
-        if profile in REAL_PROFILES:
-            rp = REAL_PROFILES[profile]
-            if profile == REAL_PROFILE:
-                brief = real_scenario_brief(DEFAULT_ROUND_MINUTES, minutes_map)
-                return {
-                    "profile": profile,
-                    "profile_label": rp["label"],
-                    "mode": "real",
-                    "low_batt_stop": low_stop,
-                    "keep_awake": keep_awake,
-                    "fix_brightness": fix_brightness,
-                    "brightness": brightness,
-                    "round_minutes": DEFAULT_ROUND_MINUTES,
-                    "seg_minutes": dict(minutes_map),
-                    "sim_brief": brief,
-                    "real_kind": None,
-                    "web_url": web_url,
-                    "video_url": video_url,
-                    "gfx": "real",
-                    "gfx_level": "real",
-                    "gfx_desc": f"随场景切换（{brief}）",
-                    "interval": interval,
-                    "stop_at": stop_at,
-                    "max_hours": max_hours,
-                    "name": name,
-                    "note": note,
-                }
-            kind = REAL_SINGLE_PROFILES[profile]
+        if profile not in REAL_PROFILES:
+            profile = REAL_PROFILE
+        rp = REAL_PROFILES[profile]
+        if profile == REAL_PROFILE:
+            brief = real_scenario_brief(DEFAULT_ROUND_MINUTES, minutes_map)
             return {
                 "profile": profile,
                 "profile_label": rp["label"],
@@ -497,37 +447,36 @@ class GuiApi:
                 "keep_awake": keep_awake,
                 "fix_brightness": fix_brightness,
                 "brightness": brightness,
-                "real_kind": kind,
+                "round_minutes": DEFAULT_ROUND_MINUTES,
+                "seg_minutes": dict(minutes_map),
+                "sim_brief": brief,
+                "real_kind": None,
                 "web_url": web_url,
                 "video_url": video_url,
                 "gfx": "real",
                 "gfx_level": "real",
-                "gfx_desc": REAL_INFO[kind]["desc"],
+                "gfx_desc": f"随场景切换（{brief}）",
                 "interval": interval,
                 "stop_at": stop_at,
                 "max_hours": max_hours,
                 "name": name,
                 "note": note,
             }
-        if profile not in PROFILES:
-            profile = "office"
-        gfx = str(config.get("gfx") or "auto")
-        if gfx not in ("auto", *GFX_LEVELS.keys()):
-            gfx = "auto"
-        gfx_level = resolve_level(gfx, profile)
-        if not (0 < interval <= 60):
-            interval = 5.0
+        kind = REAL_SINGLE_PROFILES[profile]
         return {
             "profile": profile,
-            "profile_label": PROFILES[profile]["label"],
-            "mode": "synthetic",
+            "profile_label": rp["label"],
+            "mode": "real",
             "low_batt_stop": low_stop,
             "keep_awake": keep_awake,
             "fix_brightness": fix_brightness,
             "brightness": brightness,
-            "gfx": gfx,                       # auto / off / light / medium / heavy
-            "gfx_level": gfx_level,           # 解析后的实际档位
-            "gfx_desc": gfx_desc(gfx_level),
+            "real_kind": kind,
+            "web_url": web_url,
+            "video_url": video_url,
+            "gfx": "real",
+            "gfx_level": "real",
+            "gfx_desc": REAL_INFO[kind]["desc"],
             "interval": interval,
             "stop_at": stop_at,
             "max_hours": max_hours,
@@ -621,21 +570,17 @@ class GuiApi:
 
     def _build_meta(self, cfg: Dict[str, Any], started: float, virtual: bool = False) -> Dict[str, Any]:
         st = self.static or {}
-        if cfg["profile"] == SIM_PROFILE:
-            default_name = "混合日常场景仿真续航测试"
-        elif cfg["profile"] == REAL_PROFILE:
+        if cfg["profile"] == REAL_PROFILE:
             default_name = "混合日常场景真实负载续航测试"
-        elif cfg.get("mode") == "real":
-            default_name = f"{cfg['profile_label']}续航测试"
         else:
-            default_name = f"{cfg['profile_label']}负载续航测试"
+            default_name = f"{cfg['profile_label']}续航测试"
         if virtual:
             default_name += "（虚拟电池）"
         meta = {
             "name": cfg["name"] or default_name,
             "profile": cfg["profile"],
             "profile_label": cfg["profile_label"],
-            "mode": cfg.get("mode") or "synthetic",
+            "mode": "real",
             "note": cfg["note"],
             "low_batt_stop": bool(cfg.get("low_batt_stop", True)),
             "keep_awake": bool(cfg.get("keep_awake", True)),
@@ -657,20 +602,10 @@ class GuiApi:
             "static": st,
             "source": "gui-virtual" if virtual else "gui",
             "simulated": bool(virtual),
+            "gfx": "real",
+            "gfx_desc": cfg.get("gfx_desc") or "真实应用负载",
         }
-        meta.update(self._gfx_meta(cfg))
-        if cfg["profile"] == SIM_PROFILE:
-            meta["sim"] = {
-                "round_minutes": cfg["round_minutes"],
-                "brief": cfg["sim_brief"],
-                "schedule": [
-                    {"key": s["key"], "label": s["label"], "minutes": s["minutes"],
-                     "gfx": s["gfx"], "seconds": s["seconds"]}
-                    for s in sim_segments(cfg["round_minutes"])
-                ],
-                "rounds": 0,
-            }
-        elif cfg["profile"] == REAL_PROFILE:
+        if cfg["profile"] == REAL_PROFILE:
             meta["sim"] = {
                 "mode": "real",
                 "round_minutes": cfg["round_minutes"],
@@ -684,20 +619,11 @@ class GuiApi:
                 ],
                 "rounds": 0,
             }
-        elif cfg.get("mode") == "real" and cfg.get("real_kind"):
+        elif cfg.get("real_kind"):
             kind = str(cfg["real_kind"])
             meta["real"] = {"kind": kind, "label": REAL_INFO.get(kind, {}).get("label", kind),
                             "desc": REAL_INFO.get(kind, {}).get("desc", "")}
         return meta
-
-    @staticmethod
-    def _gfx_meta(cfg: Dict[str, Any]) -> Dict[str, Any]:
-        if cfg.get("profile") == SIM_PROFILE:
-            return {"gfx": "scenario", "gfx_desc": cfg.get("gfx_desc") or "随场景切换"}
-        if cfg.get("mode") == "real":
-            return {"gfx": "real", "gfx_desc": cfg.get("gfx_desc") or "真实应用负载"}
-        level = cfg.get("gfx_level") or "off"
-        return {"gfx": level, "gfx_desc": gfx_desc(level)}
 
     def _run_test(self, cfg: Dict[str, Any], evt: threading.Event) -> None:
         started = time.time()
@@ -718,28 +644,22 @@ class GuiApi:
         rec: Optional[Recorder] = None
         prov = self.provider
         virtual = getattr(prov, "source", "") == "virtual"
-        sim = cfg["profile"] == SIM_PROFILE
         real_mixed = cfg["profile"] == REAL_PROFILE
-        real_single = cfg.get("mode") == "real" and not real_mixed
-        real_clock = cfg.get("mode") == "real"      # 真实负载按真实墙钟计时
-        tracked = sim or real_mixed
-        if sim:
-            load: Any = ScenarioLoad(cfg["round_minutes"])
-        elif real_mixed:
-            load = RealScenarioLoad(
+        real_single = not real_mixed
+        tracked = real_mixed
+        if real_mixed:
+            load: Any = RealScenarioLoad(
                 cfg["round_minutes"],
                 web_url=cfg.get("web_url"),
                 video_url=cfg.get("video_url"),
                 minutes_map=cfg.get("seg_minutes"),
             )
-        elif real_single:
+        else:
             load = make_real_load(
                 str(cfg.get("real_kind")),
                 web_url=cfg.get("web_url"),
                 video_url=cfg.get("video_url"),
             )
-        else:
-            load = LoadGenerator(cfg["profile"], gfx=cfg.get("gfx_level"))
         tracker = ScenarioTracker() if tracked else None
         status, reason = "completed", ""
         last_r = None
@@ -755,12 +675,8 @@ class GuiApi:
             write_meta(run_dir, meta)
             if tracked and tracker is not None:
                 tracker.csv_path = run_dir / "rounds.csv"
-                if sim:
-                    self._log(f"仿真运行模式：{scenario_brief(cfg['round_minutes'])}")
-                    self._log("按轮次自动切换场景（CPU + 图形负载），每段结束写入 rounds.csv")
-                else:
-                    self._log(f"真实应用混合场景：{real_scenario_brief(cfg['round_minutes'], cfg.get('seg_minutes'))}")
-                    self._log("按轮次切换真实负载（Office / 浏览器 / 视频 / 网络流量），不可用项自动降级为合成负载")
+                self._log(f"真实应用混合场景：{real_scenario_brief(cfg['round_minutes'], cfg.get('seg_minutes'))}")
+                self._log("按轮次切换真实负载（Office / 浏览器 / 视频 / 网络流量），任一段不可用时测试终止并提示")
             if virtual:
                 self._log(
                     "已跳过电池检测：使用虚拟电池（模拟数据，按真实时间放电），"
@@ -796,40 +712,14 @@ class GuiApi:
                     else:
                         self._log(f"! 屏幕亮度固定失败：{bright.message}（显示器不支持亮度控制，测试继续）")
                 load.start()
-                if tracked:
-                    meta["gfx_active"] = bool(load.gfx_active)
-                    if load.gfx_renderer:
-                        meta["gfx_renderer"] = load.gfx_renderer
-                elif real_single:
-                    meta["real_active"] = bool(getattr(load, "active", False))
-                else:
-                    meta["gfx_active"] = bool(load.gfx_active)
-                    if load.gfx is not None and load.gfx.renderer:
-                        meta["gfx_renderer"] = load.gfx.renderer
+                meta["real_active"] = bool(getattr(load, "active", False))
                 write_meta(run_dir, meta)
-                if sim:
-                    seg = load.current
-                    self._log(segment_line(seg, load.round, load.index + 1, len(load.segments)))
-                    if load.error:
-                        self._log(f"图形负载不可用（{load.error}），已降级为仅 CPU 负载")
-                elif real_mixed:
+                if real_mixed:
                     seg = load.current
                     self._log(real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
-                    if load.fallback_reason:
-                        self._log(f"! {load.fallback_reason}")
-                    else:
-                        self._log(f"真实负载：{load.detail}")
-                elif real_single:
-                    if load.error:
-                        raise RuntimeError(f"真实负载不可用：{load.error}")
-                    self._log(f"真实负载：{load.detail}")
-                elif load.gfx_level == "off":
-                    self._log("图形负载：关闭（仅 CPU 负载）")
-                elif load.gfx_active:
-                    self._log(f"图形负载：{gfx_desc(load.gfx_level)}")
-                else:
-                    err = getattr(load.gfx, "error", None) if load.gfx is not None else None
-                    self._log(f"图形负载不可用（{err or '未知原因'}），已跳过")
+                if load.error:
+                    raise RuntimeError(f"真实负载不可用：{load.error}")
+                self._log(f"真实负载：{load.detail}")
                 try:
                     next_t = time.time() + cfg["interval"]
                     last_log_pct: Optional[float] = None
@@ -838,7 +728,7 @@ class GuiApi:
                     while not evt.is_set():
                         r = rec.sample()
                         last_r = r
-                        sample_ts = time.time() if real_clock else r.ts
+                        sample_ts = time.time()
                         last_ts_clock = sample_ts
                         if t0_read is None:
                             t0_read = sample_ts
@@ -847,9 +737,8 @@ class GuiApi:
                                 tracker.begin(load.round, load.index + 1, len(load.segments), seg, sample_ts, 0.0)
                         elapsed = sample_ts - t0_read
                         pct = r.percent
-                        if real_single or real_mixed:
-                            last_real_detail = getattr(load, "detail", "")
-                            last_real_active = bool(getattr(load, "active", False))
+                        last_real_detail = getattr(load, "detail", "")
+                        last_real_active = bool(getattr(load, "active", False))
                         with self.lock:
                             # elapsed 由独立计时线程持续刷新（见 _run_test 开头）
                             self.test["percent"] = pct
@@ -866,7 +755,7 @@ class GuiApi:
                                     "active": last_real_active,
                                 }
 
-                        # ---- 仿真 / 真实混合：段计时 / 场景轮换 ----
+                        # ---- 真实混合：段计时 / 场景轮换 ----
                         if tracked and tracker is not None and seg is not None and seg_t0 is not None:
                             tracker.sample(r)
                             seg_elapsed = max(0.0, sample_ts - seg_t0)
@@ -876,14 +765,10 @@ class GuiApi:
                                 seg_t0 = sample_ts
                                 tracker.begin(load.round, load.index + 1, len(load.segments), seg, sample_ts, elapsed)
                                 seg_elapsed = 0.0
-                                if sim:
-                                    self._log(segment_line(seg, load.round, load.index + 1, len(load.segments)))
-                                else:
-                                    self._log(real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
-                                    if load.fallback_reason:
-                                        self._log(f"! {load.fallback_reason}")
-                                    else:
-                                        self._log(f"真实负载：{load.detail}")
+                                self._log(real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
+                                if load.error:
+                                    raise RuntimeError(f"真实负载不可用：{load.error}")
+                                self._log(f"真实负载：{load.detail}")
                             with self.lock:
                                 entry: Dict[str, Any] = {
                                     "round": load.round,
@@ -893,10 +778,9 @@ class GuiApi:
                                     "label": seg["label"],
                                     "elapsed": round(seg_elapsed, 1),
                                     "total": float(seg["seconds"]),
+                                    "detail": getattr(load, "detail", ""),
+                                    "mode": getattr(load, "segment_mode", ""),
                                 }
-                                if real_mixed:
-                                    entry["detail"] = getattr(load, "detail", "")
-                                    entry["mode"] = getattr(load, "segment_mode", "")
                                 self.test["sim"] = entry
 
                         if pct is not None and (last_log_pct is None or last_log_pct - pct >= 10.0):
@@ -942,7 +826,7 @@ class GuiApi:
             if real_single:
                 if isinstance(meta.get("real"), dict):
                     meta["real"]["detail"] = last_real_detail or getattr(load, "detail", "")
-                meta["real_active"] = bool(last_real_active)
+            meta["real_active"] = bool(last_real_active)
 
             readings = read_csv(rec.csv_path)
             summary = analyze(readings, meta)
