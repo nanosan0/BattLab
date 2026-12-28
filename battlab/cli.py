@@ -33,7 +33,7 @@ from .scenario import (
     real_scenario_brief, real_segment_line, scenario_brief, segment_line,
 )
 from .monitor import (
-    KeepAwake, Recorder, host_summary, load_meta, save_summary,
+    BrightnessLock, KeepAwake, Recorder, host_summary, load_meta, save_summary,
     set_brightness, write_meta,
 )
 from .providers import BatteryProvider, VirtualBattery, create_provider
@@ -309,6 +309,9 @@ def cmd_test(args: argparse.Namespace) -> int:
     real_clock = (real_mixed or real_single)      # 真实负载按真实墙钟计时
     low_batt_stop = bool(getattr(args, "low_batt_stop", True))
     keep_awake = bool(getattr(args, "keep_awake", True))
+    fix_brightness = bool(getattr(args, "fix_brightness", True))
+    brightness_arg = getattr(args, "brightness", None)
+    brightness = 80 if brightness_arg is None else max(0, min(100, int(brightness_arg)))
     rm = getattr(args, "sim_minutes", None)
     real_kind: Optional[str] = None
     web_url = getattr(args, "web_url", None)
@@ -381,13 +384,14 @@ def cmd_test(args: argparse.Namespace) -> int:
         "mode": mode,
         "low_batt_stop": low_batt_stop,
         "keep_awake": keep_awake,
+        "fix_brightness": fix_brightness,
         "note": args.note or "",
         "interval": args.interval,
         "started_at": started,
         "started_text": datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S"),
         "stop_at": args.stop_at,
         "max_hours": args.max_hours,
-        "brightness": args.brightness,
+        "brightness": (brightness if fix_brightness else brightness_arg),
         "threads": args.threads,
         "duty": args.duty,
         "version": __version__,
@@ -451,6 +455,10 @@ def cmd_test(args: argparse.Namespace) -> int:
         print("  电源保持   测试期间阻止系统睡眠和黑屏（--no-keep-awake 可关闭）")
     else:
         print("  电源保持   已关闭阻止睡眠 / 黑屏（系统可能自动睡眠或熄屏）")
+    if fix_brightness:
+        print(f"  亮度固定   测试期间固定屏幕亮度 {brightness}%（结束时恢复原亮度；--no-fix-brightness 可关闭）")
+    else:
+        print("  亮度固定   已关闭（测试期间不调整屏幕亮度）")
     if low_batt_stop:
         print(f"  停止条件   电量 ≤ {args.stop_at}%  或  {args.max_hours} 小时")
     else:
@@ -464,9 +472,9 @@ def cmd_test(args: argparse.Namespace) -> int:
     else:
         print("  请断开电源适配器；保持屏幕亮度、Wi-Fi、后台程序不变。")
     print("  测试中请勿合盖或运行其它大负载程序；按 Ctrl+C 可提前结束并生成报告。")
-    if args.brightness is not None:
-        ok, msg = set_brightness(args.brightness)
-        print(f"  亮度设置   {args.brightness}% → {msg}")
+    if not fix_brightness and brightness_arg is not None:
+        ok, msg = set_brightness(brightness_arg)
+        print(f"  亮度设置   {brightness_arg}% → {msg}")
     print(LINE)
 
     rec = Recorder(run_dir, provider, args.interval).open()
@@ -485,7 +493,14 @@ def cmd_test(args: argparse.Namespace) -> int:
     last_active = False
 
     try:
-        with KeepAwake(enabled=keep_awake, prevent_display=True):
+        with KeepAwake(enabled=keep_awake, prevent_display=True), \
+                BrightnessLock(level=brightness, enabled=fix_brightness) as bright:
+            if fix_brightness:
+                if bright.ok:
+                    extra = f"（原亮度 {bright.original}%，测试结束后恢复）" if bright.original is not None else ""
+                    print(f"  亮度结果   屏幕亮度已固定为 {brightness}%{extra}")
+                else:
+                    print(f"  ! 屏幕亮度固定失败：{bright.message}（显示器不支持亮度控制，测试继续）")
             load.start()
             if tracked:
                 meta["gfx_active"] = bool(load.gfx_active)
@@ -807,11 +822,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="关闭低电量自动停止：忽略 --stop-at，持续到手动停止 / 电量耗尽（0%%）/ 最长时长")
     p.add_argument("--no-keep-awake", dest="keep_awake", action="store_false", default=True,
                    help="测试期间不阻止系统睡眠和黑屏（默认阻止睡眠与黑屏）")
+    p.add_argument("--no-fix-brightness", dest="fix_brightness", action="store_false", default=True,
+                   help="关闭亮度固定：测试期间不修改屏幕亮度（默认固定为 80%% 并在结束后恢复）")
     p.add_argument("--max-hours", type=float, default=12.0, help="最长测试时长，小时（默认 12）")
     p.add_argument("--min-start", type=float, default=0.0, help="要求的最低起始电量（默认 0，即不限制）")
     p.add_argument("--threads", type=int, default=None, help="自定义负载线程数（覆盖档位默认值）")
     p.add_argument("--duty", type=float, default=None, help="自定义负载占空比 0~1（覆盖档位默认值）")
-    p.add_argument("--brightness", type=int, default=None, help="尝试把屏幕亮度设为该值（0-100）")
+    p.add_argument("--brightness", type=int, default=None,
+                   help="测试期间固定的屏幕亮度 0-100（默认 80；加 --no-fix-brightness 时仅设置一次）")
     p.add_argument("--name", default=None, help="测试名称（显示在报告标题）")
     p.add_argument("--note", default="", help="备注（如环境、条件）")
     p.add_argument("-o", "--out", default="runs", help="输出目录（默认 runs）")

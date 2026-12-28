@@ -22,6 +22,26 @@ from battlab import gui
 from battlab.readings import Reading
 from battlab.scenario import ScenarioLoad
 
+# 单元测试不真正调用 WMI / PowerShell 改屏幕亮度（默认开启亮度固定会触发）：
+# 模块级统一替换为“设备不支持”，需要验证成功路径的用例在测试内再 mock 覆盖。
+_BRIGHT_PATCHES = []
+
+
+def setUpModule():
+    for target, ret in (
+        ("battlab.monitor.set_brightness_keep", (False, "测试环境跳过亮度控制", None)),
+        ("battlab.monitor.set_brightness", (False, "测试环境跳过亮度控制")),
+        ("battlab.monitor.get_brightness", None),
+    ):
+        p = mock.patch(target, return_value=ret)
+        p.start()
+        _BRIGHT_PATCHES.append(p)
+
+
+def tearDownModule():
+    while _BRIGHT_PATCHES:
+        _BRIGHT_PATCHES.pop().stop()
+
 
 class FakeProvider:
     """模拟电池：每次 read() 电量下降 step。"""
@@ -291,6 +311,133 @@ class TestKeepAwakeConfig(unittest.TestCase):
                 rd = Path(tmp) / api.test["result"]["run_id"]
                 meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
                 self.assertIs(meta["keep_awake"], True)
+
+
+class TestBrightnessConfig(unittest.TestCase):
+    def test_normalize_brightness(self):
+        for prof in ("sim", "real", "real_web", "office"):
+            c = gui.GuiApi._normalize_config({"profile": prof})
+            self.assertIs(c["fix_brightness"], True, prof)
+            self.assertEqual(c["brightness"], 80, prof)
+            c = gui.GuiApi._normalize_config(
+                {"profile": prof, "fix_brightness": False, "brightness": 55})
+            self.assertIs(c["fix_brightness"], False, prof)
+            self.assertEqual(c["brightness"], 55, prof)
+        c = gui.GuiApi._normalize_config({"profile": "office", "fix_brightness": "false"})
+        self.assertIs(c["fix_brightness"], False)
+        c = gui.GuiApi._normalize_config({"profile": "office", "brightness": 150})
+        self.assertEqual(c["brightness"], 100)
+        c = gui.GuiApi._normalize_config({"profile": "office", "brightness": -5})
+        self.assertEqual(c["brightness"], 0)
+        c = gui.GuiApi._normalize_config({"profile": "office", "brightness": "abc"})
+        self.assertEqual(c["brightness"], 80)
+
+    def test_brightness_lock_disabled(self):
+        from battlab.monitor import BrightnessLock
+        with mock.patch("battlab.monitor.set_brightness_keep") as keep, \
+                mock.patch("battlab.monitor.set_brightness") as sb:
+            with BrightnessLock(level=70, enabled=False) as b:
+                self.assertFalse(b.ok)
+                self.assertFalse(b._active)
+            keep.assert_not_called()
+            sb.assert_not_called()
+
+    def test_brightness_lock_apply_and_restore(self):
+        from battlab.monitor import BrightnessLock
+        calls = []
+
+        def fake_set(level):
+            calls.append(level)
+            return True, "已设置亮度"
+
+        with mock.patch("battlab.monitor.set_brightness_keep",
+                        return_value=(True, "已设置亮度", 45)) as keep, \
+                mock.patch("battlab.monitor.set_brightness", side_effect=fake_set):
+            with BrightnessLock(level=70, enabled=True, reapply_seconds=60) as b:
+                self.assertTrue(b.ok)
+                self.assertEqual(b.original, 45)
+                keep.assert_called_once_with(70)
+            self.assertEqual(calls, [45])   # 退出时恢复原亮度
+
+    def test_brightness_lock_same_level_no_restore(self):
+        from battlab.monitor import BrightnessLock
+        calls = []
+        with mock.patch("battlab.monitor.set_brightness_keep",
+                        return_value=(True, "已设置亮度", 70)), \
+                mock.patch("battlab.monitor.set_brightness",
+                           side_effect=lambda lv: (calls.append(lv) or (True, "已设置亮度"))):
+            with BrightnessLock(level=70, enabled=True, reapply_seconds=60):
+                pass
+        self.assertEqual(calls, [])
+
+    def test_brightness_default_logged_and_meta(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)), \
+                    mock.patch("battlab.monitor.set_brightness_keep",
+                               return_value=(True, "已设置亮度", 55)), \
+                    mock.patch("battlab.monitor.set_brightness", return_value=(True, "已设置亮度")):
+                api = make_api(fake)
+                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=15)
+                t = api.live()["test"]
+                self.assertIs(t["fix_brightness"], True)
+                self.assertEqual(t["brightness"], 80)
+                self.assertTrue(any("屏幕亮度已固定为 80%" in ln for ln in api.test["log"]),
+                                api.test["log"])
+                rd = Path(tmp) / api.test["result"]["run_id"]
+                meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
+                self.assertIs(meta["fix_brightness"], True)
+                self.assertEqual(meta["brightness"], 80)
+
+    def test_brightness_disabled_logged_and_meta(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5,
+                                    "fix_brightness": False})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=15)
+                t = api.live()["test"]
+                self.assertIs(t["fix_brightness"], False)
+                self.assertTrue(any("已关闭「固定屏幕亮度」" in ln for ln in api.test["log"]),
+                                api.test["log"])
+                rd = Path(tmp) / api.test["result"]["run_id"]
+                meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
+                self.assertIs(meta["fix_brightness"], False)
+                self.assertIsNone(meta["brightness"])
+
+    def test_brightness_unsupported_still_runs(self):
+        """设备不支持亮度控制时只记日志，测试照常完成。"""
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)):
+                api = make_api(fake)
+                r = api.test_start({"profile": "idle", "interval": 0.02, "stop_at": 5})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=15)
+                self.assertEqual(api.test["status"], "done")
+                self.assertTrue(any("屏幕亮度固定失败" in ln for ln in api.test["log"]),
+                                api.test["log"])
+
+
+class TestSysInfo(unittest.TestCase):
+    def test_cpu_frequency(self):
+        from battlab.sysinfo import cpu_frequency_mhz
+        v = cpu_frequency_mhz()
+        if v is not None:
+            self.assertGreater(v, 100.0)
+            self.assertLess(v, 20000.0)
+
+    def test_screen_refresh(self):
+        from battlab.sysinfo import screen_refresh_hz
+        v = screen_refresh_hz()
+        if v is not None:
+            self.assertIsInstance(v, int)
+            self.assertGreaterEqual(v, 20)
+            self.assertLessEqual(v, 1000)
 
 
 class TestReportsAndSafety(unittest.TestCase):

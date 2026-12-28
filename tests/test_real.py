@@ -30,6 +30,25 @@ from battlab.scenario import (
     RealScenarioLoad, real_scenario_brief, real_segment_line, real_segments,
 )
 
+# 单元测试不真正调用 WMI / PowerShell 改屏幕亮度
+_BRIGHT_PATCHES = []
+
+
+def setUpModule():
+    for target, ret in (
+        ("battlab.monitor.set_brightness_keep", (False, "测试环境跳过亮度控制", None)),
+        ("battlab.monitor.set_brightness", (False, "测试环境跳过亮度控制")),
+        ("battlab.monitor.get_brightness", None),
+    ):
+        p = mock.patch(target, return_value=ret)
+        p.start()
+        _BRIGHT_PATCHES.append(p)
+
+
+def tearDownModule():
+    while _BRIGHT_PATCHES:
+        _BRIGHT_PATCHES.pop().stop()
+
 
 class FakeRealLoad:
     """假真实负载：记录 start/stop，按需模拟失败。"""

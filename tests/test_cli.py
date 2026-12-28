@@ -15,6 +15,25 @@ if str(ROOT) not in sys.path:
 from battlab import cli
 from battlab.readings import Reading
 
+# 单元测试不真正调用 WMI / PowerShell 改屏幕亮度
+_BRIGHT_PATCHES = []
+
+
+def setUpModule():
+    for target, ret in (
+        ("battlab.monitor.set_brightness_keep", (False, "测试环境跳过亮度控制", None)),
+        ("battlab.monitor.set_brightness", (False, "测试环境跳过亮度控制")),
+        ("battlab.monitor.get_brightness", None),
+    ):
+        p = mock.patch(target, return_value=ret)
+        p.start()
+        _BRIGHT_PATCHES.append(p)
+
+
+def tearDownModule():
+    while _BRIGHT_PATCHES:
+        _BRIGHT_PATCHES.pop().stop()
+
 
 class FakeProvider:
     """模拟一块电池：每次读取电量下降 2%。"""
@@ -127,6 +146,35 @@ class TestTestFlow(unittest.TestCase):
             d = sorted(Path(tmp).iterdir())[0]
             meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
             self.assertIs(meta["keep_awake"], False)
+
+    def test_brightness_default_and_disable(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake), \
+                    mock.patch("battlab.monitor.set_brightness_keep",
+                               return_value=(True, "已设置亮度", 50)), \
+                    mock.patch("battlab.monitor.set_brightness", return_value=(True, "已设置亮度")):
+                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                                  "--out", tmp])
+            self.assertEqual(code, 0, out)
+            self.assertIn("屏幕亮度已固定为 80%", out)
+            d = sorted(Path(tmp).iterdir())[0]
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            self.assertIs(meta["fix_brightness"], True)
+            self.assertEqual(meta["brightness"], 80)
+
+    def test_no_fix_brightness_flag(self):
+        fake = FakeProvider(start=8.0, step=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "create_provider", lambda: fake):
+                code, out = _run(["test", "--profile", "idle", "-i", "0.02", "--stop-at", "5",
+                                  "--no-fix-brightness", "--out", tmp])
+            self.assertEqual(code, 0, out)
+            self.assertIn("亮度固定   已关闭", out)
+            d = sorted(Path(tmp).iterdir())[0]
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            self.assertIs(meta["fix_brightness"], False)
+            self.assertIsNone(meta["brightness"])
 
     def test_rejects_when_ac_online(self):
         fake = FakeProvider(ac=True)

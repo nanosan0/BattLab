@@ -11,6 +11,7 @@ import ctypes
 import math
 import os
 import sys
+import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +31,8 @@ from .cpu_power import CpuPower
 from .gfx import PROFILE_GFX, gfx_desc, resolve_level
 from .gpu import GpuUsage
 from .gui import GuiApi, _res_path
+from .monitor import get_brightness
+from .sysinfo import CpuFrequency, screen_refresh_hz
 from .real import REAL_INFO, REAL_PROFILE, REAL_PROFILES, REAL_SINGLE_PROFILES, probe_real
 from .real_web import DEFAULT_HOME_URL, DEFAULT_VIDEO_URL
 from .scenario import (
@@ -57,8 +60,8 @@ PROFILES = [
     ("real", "真实应用 · 混合日常（Office / 浏览器 / 视频 / 网络）"),
 ]
 PROFILE_DESC = {
-    "real": "真实应用混合场景：按轮次切换真实负载 —— 办公生产力（Office 自动化）→ 网页浏览（自定义网址滑动）→ "
-            "视频播放（自定义视频地址）→ 社交 / 会议（真实网络流量）；某段不可用时自动降级为合成负载。",
+    "real": "真实混合场景（按轮次切换，不可用项自动降级）：办公（Office 自动化）→ 网页（自定义网址）→ "
+            "视频（自定义视频）→ 网络（真实流量）。",
     "real_video": f"{REAL_INFO['video']['desc']}。{REAL_INFO['video']['hint']}。",
     "real_web": f"{REAL_INFO['web']['desc']}。{REAL_INFO['web']['hint']}。",
     "real_office": f"{REAL_INFO['office']['desc']}。{REAL_INFO['office']['hint']}。",
@@ -1088,6 +1091,10 @@ class MainWindow(QMainWindow):
         self.meter = SysMeter()
         self.gpu = GpuUsage()
         self.cpu_power = CpuPower()
+        self.cpu_freq = CpuFrequency()
+        self._refresh_hz: Optional[int] = None
+        self._refresh_ts = 0.0
+        self._screen_brightness: Optional[int] = None
         self._log_index = 0
         self._metric = "overview"
         self._last_status = "idle"
@@ -1097,7 +1104,7 @@ class MainWindow(QMainWindow):
         self._accent_labels: List[Tuple[QLabel, str]] = []   # 随主题刷新颜色的数值标签
 
         self.setWindowTitle("BattLab · 笔记本电池健康与续航测试")
-        self.resize(1290, 870)
+        self.resize(1290, 980)
         self.setMinimumSize(1100, 720)
 
         root = QWidget()
@@ -1134,6 +1141,7 @@ class MainWindow(QMainWindow):
         self.timer.setInterval(500)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
+        threading.Thread(target=self._load_brightness, name="battlab-bright", daemon=True).start()
         self._tick()
 
     # ---------------- UI 构建 ----------------
@@ -1224,7 +1232,7 @@ class MainWindow(QMainWindow):
         scroll.setWidget(inner)
         v = QVBoxLayout(inner)
         v.setContentsMargins(0, 0, 4, 0)
-        v.setSpacing(5)
+        v.setSpacing(4)
 
         v.addWidget(_lbl("测试场景", "field"))
         self.cb_profile = QComboBox()
@@ -1247,6 +1255,7 @@ class MainWindow(QMainWindow):
         self.ed_web_url.setText(DEFAULT_HOME_URL)
         self.ed_web_url.setPlaceholderText("例如 https://www.bilibili.com/")
         self.ed_web_url.setToolTip("网页浏览场景打开的网址")
+        self.ed_web_url.setFixedHeight(28)
         row_web.addWidget(self.ed_web_url, 1)
         v.addLayout(row_web)
         row_video = QHBoxLayout()
@@ -1259,6 +1268,7 @@ class MainWindow(QMainWindow):
         self.ed_video_url.setText(DEFAULT_VIDEO_URL)
         self.ed_video_url.setPlaceholderText("例如 https://www.bilibili.com/video/BV...")
         self.ed_video_url.setToolTip("视频播放场景打开的视频页地址")
+        self.ed_video_url.setFixedHeight(28)
         row_video.addWidget(self.ed_video_url, 1)
         v.addLayout(row_video)
 
@@ -1338,6 +1348,27 @@ class MainWindow(QMainWindow):
             "取消勾选：不干预系统电源设置，系统可能按电源计划自动睡眠 / 熄屏。"
         )
         v.addWidget(self.chk_keep_awake)
+
+        row_bright = QHBoxLayout()
+        row_bright.setSpacing(8)
+        self.chk_fix_brightness = QCheckBox("测试中固定屏幕亮度")
+        self.chk_fix_brightness.setChecked(True)
+        self.chk_fix_brightness.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_fix_brightness.setToolTip(
+            "勾选（默认）：测试期间把屏幕亮度固定为右侧设定值，并定期重申以抵消系统自适应亮度 / 节能调暗，\n"
+            "测试结束后自动恢复原亮度。支持 DDC/CI（多数内屏与外接显示器）及 WMI 亮度控制；不支持时自动跳过。\n"
+            "取消勾选：不调整屏幕亮度。"
+        )
+        self.chk_fix_brightness.toggled.connect(self._on_fix_brightness_toggled)
+        self.spin_brightness = QSpinBox()
+        self.spin_brightness.setRange(0, 100)
+        self.spin_brightness.setValue(80)
+        self.spin_brightness.setSuffix(" %")
+        self.spin_brightness.setToolTip("测试期间固定的屏幕亮度（0-100，默认 80）")
+        row_bright.addWidget(self.chk_fix_brightness)
+        row_bright.addWidget(self.spin_brightness)
+        row_bright.addStretch(1)
+        v.addLayout(row_bright)
 
         row_low = QHBoxLayout()
         row_low.setSpacing(8)
@@ -1430,6 +1461,9 @@ class MainWindow(QMainWindow):
         self.v_power = self._cell(grid, 1, 0, "电池放电功率", "N/A", "orange")
         self.v_temp = self._cell(grid, 1, 1, "电池温度", "--", "red")
         self.v_gpu = self._cell(grid, 1, 2, "GPU 使用率", "--", "cyan")
+        self.v_cpu_freq = self._cell(grid, 2, 0, "CPU 频率", "--", "blue")
+        self.v_refresh = self._cell(grid, 2, 1, "屏幕刷新率", "--", "cyan")
+        self.v_brightness = self._cell(grid, 2, 2, "屏幕亮度", "--", "orange")
         v.addLayout(grid)
 
         grid2 = QGridLayout()
@@ -1693,6 +1727,16 @@ class MainWindow(QMainWindow):
         self._sync_virtual_label()
         self._tick()
 
+    def _on_fix_brightness_toggled(self, on: bool) -> None:
+        self.spin_brightness.setEnabled(bool(on))
+
+    def _load_brightness(self) -> None:
+        try:
+            v = get_brightness()
+        except Exception:
+            v = None
+        self._screen_brightness = v
+
     def _sync_virtual_label(self) -> None:
         if self.chk_virtual.isChecked():
             self.lbl_virtual.setText(
@@ -1717,6 +1761,8 @@ class MainWindow(QMainWindow):
             "stop_at": float(self.cb_stop.currentData() or 5),
             "low_batt_stop": self.chk_low_stop.isChecked(),
             "keep_awake": self.chk_keep_awake.isChecked(),
+            "fix_brightness": self.chk_fix_brightness.isChecked(),
+            "brightness": int(self.spin_brightness.value()),
             "interval": float(self.cb_interval.currentData() or 5),
             "max_hours": 12.0,
             "name": "",
@@ -1842,6 +1888,20 @@ class MainWindow(QMainWindow):
         self.v_cpu_power.setText(f"{cpu_pwr_now:.1f} W" if cpu_pwr_now is not None else "--")
         gv = self.gpu.read()
         self.v_gpu.setText(f"{gv:.0f}%" if gv is not None else "--")
+        mhz = self.cpu_freq.read()
+        self.v_cpu_freq.setText(f"{mhz / 1000.0:.2f} GHz" if mhz else "--")
+        now_t = time.time()
+        if self._refresh_hz is None or now_t - self._refresh_ts > 10.0:
+            self._refresh_ts = now_t
+            hz = screen_refresh_hz()
+            if hz:
+                self._refresh_hz = hz
+        self.v_refresh.setText(f"{self._refresh_hz} Hz" if self._refresh_hz else "--")
+        if st == "running" and t.get("fix_brightness") and t.get("brightness") is not None:
+            br_now: Optional[int] = int(t["brightness"])
+        else:
+            br_now = self._screen_brightness
+        self.v_brightness.setText(f"{br_now}%" if br_now is not None else "--")
         self.v_state.setText({"idle": "空闲", "running": "测试中", "done": "已完成"}.get(st, st))
 
         # 预计可用续航：优先用系统/后端的预估（remaining_wh÷功率 或系统 EstimatedTime），
@@ -1950,6 +2010,8 @@ class MainWindow(QMainWindow):
             res = t.get("result") or {}
             if res.get("run_id"):
                 self.txt_log.appendPlainText(f"[{datetime.now().strftime('%H:%M:%S')}]  报告已生成：{res.get('run_id')}  （点「历史报告」查看）")
+            # 测试结束后亮度已恢复原值，后台重新读一次当前亮度
+            threading.Thread(target=self._load_brightness, name="battlab-bright", daemon=True).start()
         self._last_status = st
 
     def closeEvent(self, ev) -> None:
@@ -1972,6 +2034,10 @@ class MainWindow(QMainWindow):
             pass
         try:
             self.cpu_power.close()
+        except Exception:
+            pass
+        try:
+            self.cpu_freq.close()
         except Exception:
             pass
         ev.accept()

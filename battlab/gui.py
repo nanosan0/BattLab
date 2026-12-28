@@ -27,7 +27,7 @@ from . import __version__
 from .analyzer import analyze
 from .demo import make_demo_readings
 from .gfx import GFX_LEVELS, gfx_desc, resolve_level
-from .monitor import KeepAwake, Recorder, host_summary, save_summary, write_meta
+from .monitor import BrightnessLock, KeepAwake, Recorder, host_summary, save_summary, write_meta
 from .providers import VirtualBattery, create_provider
 from .readings import read_csv, write_csv
 from .report import render_report
@@ -330,6 +330,8 @@ class GuiApi:
             "gfx_desc": cfg.get("gfx_desc"),
             "low_batt_stop": bool(cfg.get("low_batt_stop", True)),
             "keep_awake": bool(cfg.get("keep_awake", True)),
+            "fix_brightness": bool(cfg.get("fix_brightness", True)),
+            "brightness": cfg.get("brightness"),
             "sim": t.get("sim"),
             "real": t.get("real"),
             "log": list(t["log"][-30:]),
@@ -418,6 +420,13 @@ class GuiApi:
             keep_awake = raw_awake.strip().lower() not in ("0", "false", "no", "off", "")
         else:
             keep_awake = bool(raw_awake)
+        # 测试期间固定屏幕亮度（默认开启，默认 80%）
+        raw_fix_br = config.get("fix_brightness", True)
+        if isinstance(raw_fix_br, str):
+            fix_brightness = raw_fix_br.strip().lower() not in ("0", "false", "no", "off", "")
+        else:
+            fix_brightness = bool(raw_fix_br)
+        brightness = int(round(clamp(config.get("brightness"), 0, 100, 80)))
         max_hours = clamp(config.get("max_hours"), 0.05, 48, 12)
         name = str(config.get("name") or "").strip()[:60]
         note = str(config.get("note") or "").strip()[:200]
@@ -439,6 +448,8 @@ class GuiApi:
                 "mode": "sim",
                 "low_batt_stop": low_stop,
                 "keep_awake": keep_awake,
+                "fix_brightness": fix_brightness,
+                "brightness": brightness,
                 "round_minutes": rm,
                 "sim_brief": brief,
                 "gfx": "auto",
@@ -459,7 +470,9 @@ class GuiApi:
                     "profile_label": rp["label"],
                     "mode": "real",
                     "low_batt_stop": low_stop,
-                "keep_awake": keep_awake,
+                    "keep_awake": keep_awake,
+                    "fix_brightness": fix_brightness,
+                    "brightness": brightness,
                     "round_minutes": DEFAULT_ROUND_MINUTES,
                     "seg_minutes": dict(minutes_map),
                     "sim_brief": brief,
@@ -482,6 +495,8 @@ class GuiApi:
                 "mode": "real",
                 "low_batt_stop": low_stop,
                 "keep_awake": keep_awake,
+                "fix_brightness": fix_brightness,
+                "brightness": brightness,
                 "real_kind": kind,
                 "web_url": web_url,
                 "video_url": video_url,
@@ -508,6 +523,8 @@ class GuiApi:
             "mode": "synthetic",
             "low_batt_stop": low_stop,
             "keep_awake": keep_awake,
+            "fix_brightness": fix_brightness,
+            "brightness": brightness,
             "gfx": gfx,                       # auto / off / light / medium / heavy
             "gfx_level": gfx_level,           # 解析后的实际档位
             "gfx_desc": gfx_desc(gfx_level),
@@ -622,12 +639,14 @@ class GuiApi:
             "note": cfg["note"],
             "low_batt_stop": bool(cfg.get("low_batt_stop", True)),
             "keep_awake": bool(cfg.get("keep_awake", True)),
+            "fix_brightness": bool(cfg.get("fix_brightness", True)),
             "interval": cfg["interval"],
             "started_at": started,
             "started_text": datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S"),
             "stop_at": cfg["stop_at"],
             "max_hours": cfg["max_hours"],
-            "brightness": None,
+            "brightness": (int(cfg["brightness"]) if cfg.get("fix_brightness", True)
+                           and cfg.get("brightness") is not None else None),
             "version": __version__,
             "host": host_summary(),
             "manufacturer": st.get("manufacturer"),
@@ -761,8 +780,21 @@ class GuiApi:
                 self._log("测试期间阻止系统睡眠和黑屏（可在左侧取消勾选「测试中阻止睡眠和黑屏」）")
             else:
                 self._log("已关闭「阻止睡眠和黑屏」：测试期间系统可能按电源计划自动睡眠 / 熄屏")
+            fix_brightness = bool(cfg.get("fix_brightness", True))
+            brightness = int(cfg.get("brightness") if cfg.get("brightness") is not None else 80)
+            if fix_brightness:
+                self._log(f"测试期间固定屏幕亮度为 {brightness}%（结束时恢复原亮度，可在左侧取消勾选「测试中固定屏幕亮度」）")
+            else:
+                self._log("已关闭「固定屏幕亮度」：测试期间不调整屏幕亮度")
 
-            with KeepAwake(enabled=keep_awake, prevent_display=True):
+            with KeepAwake(enabled=keep_awake, prevent_display=True), \
+                    BrightnessLock(level=brightness, enabled=fix_brightness) as bright:
+                if fix_brightness:
+                    if bright.ok:
+                        extra = f"（原亮度 {bright.original}%，测试结束后恢复）" if bright.original is not None else ""
+                        self._log(f"屏幕亮度已固定为 {brightness}%{extra}")
+                    else:
+                        self._log(f"! 屏幕亮度固定失败：{bright.message}（显示器不支持亮度控制，测试继续）")
                 load.start()
                 if tracked:
                     meta["gfx_active"] = bool(load.gfx_active)
