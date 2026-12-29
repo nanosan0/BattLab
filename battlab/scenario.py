@@ -8,8 +8,9 @@
 也可只给每轮总时长 round_minutes，按 4:3:4:2 等比缩放。
 
 只使用真实应用负载：某段对应的真实负载不可用时（未装 Office / 网络不通 / 页面或视频
-资源缺失 / 启动异常），不使用任何合成负载替代，而是把原因记录在 error，
-由上层（CLI / GUI）终止测试并提示原因。
+资源缺失 / 启动异常），不使用任何合成负载替代，而是记录原因并跳过该段，继续执行其余
+场景（跳过的段不施加负载、不占时长、不计入场景统计）；若连续一轮内所有场景都不可用，
+则标记 fatal 并由上层（CLI / GUI）终止测试并提示原因。
 """
 from __future__ import annotations
 
@@ -137,7 +138,8 @@ class RealScenarioLoad:
     """真实应用混合场景：按轮次循环切换真实负载（Office → 浏览器 → 视频 → 网络流量）。
 
     只使用真实应用负载：某段不可用时（未装 Office / 网络不通 / 页面或视频资源缺失 / 启动异常），
-    不再降级为任何合成负载，而是把原因记录在 error，由上层终止测试并提示。
+    不降级为任何合成负载，而是记录原因（error / skipped）并跳过该段，由上层继续下一段；
+    若连续一轮内所有场景都不可用，则置 fatal=True，由上层终止测试并提示。
     """
 
     def __init__(self, round_minutes: float = DEFAULT_ROUND_MINUTES,
@@ -151,6 +153,9 @@ class RealScenarioLoad:
         self.index: int = -1
         self.round: int = 0
         self.error: Optional[str] = None
+        self.fatal: bool = False
+        self.skipped: List[Dict[str, Any]] = []
+        self._fail_streak: int = 0
         self.segment_mode: str = ""        # "real" | "unavailable"
         self._real = None
 
@@ -176,6 +181,9 @@ class RealScenarioLoad:
         self.index = -1
         self.round = 1
         self.error = None
+        self.fatal = False
+        self.skipped = []
+        self._fail_streak = 0
         return self.next_segment()
 
     def next_segment(self) -> Dict[str, Any]:
@@ -197,9 +205,28 @@ class RealScenarioLoad:
                 pass
             self._real = None
 
+    def _mark_unavailable(self, seg: Dict[str, Any], reason: str) -> None:
+        """记录当前段不可用：累计失败计数，一轮内全部不可用时标记 fatal。"""
+        self.segment_mode = "unavailable"
+        self._fail_streak += 1
+        self.skipped.append({
+            "round": self.round,
+            "index": self.index + 1,
+            "key": seg["key"],
+            "label": seg["label"],
+            "reason": reason,
+        })
+        if self._fail_streak >= len(self.segments):
+            self.fatal = True
+            self.error = f"所有真实场景均不可用（{reason}）"
+        else:
+            self.fatal = False
+            self.error = reason
+
     def _apply(self, seg: Dict[str, Any]) -> None:
         self._stop_current()
         self.error = None
+        self.fatal = False
         kind = str(seg.get("real") or "office")
         label = REAL_INFO.get(kind, {}).get("label", kind)
         real = None
@@ -217,8 +244,7 @@ class RealScenarioLoad:
                     real.stop()
                 except Exception:
                     pass
-            self.error = f"{label}启动异常：{exc}"
-            self.segment_mode = "unavailable"
+            self._mark_unavailable(seg, f"{label}启动异常：{exc}")
             return
         if real.error:
             reason = str(real.error)
@@ -226,11 +252,11 @@ class RealScenarioLoad:
                 real.stop()
             except Exception:
                 pass
-            self.error = f"{label}不可用（{reason}）"
-            self.segment_mode = "unavailable"
+            self._mark_unavailable(seg, f"{label}不可用（{reason}）")
             return
         self._real = real
         self.segment_mode = "real"
+        self._fail_streak = 0
 
     def stop(self) -> None:
         self._stop_current()
@@ -241,6 +267,21 @@ class RealScenarioLoad:
 
     def __exit__(self, *exc) -> None:
         self.stop()
+
+
+def advance_available(load: RealScenarioLoad, on_skip=None) -> Optional[Dict[str, Any]]:
+    """跳过不可用的真实负载段，返回当前可用段；全部场景不可用（fatal）时返回 None。
+
+    on_skip(seg, reason) 会在每跳过一个不可用段时调用，便于上层打印日志。
+    """
+    seg = load.current
+    while load.error:
+        if on_skip is not None:
+            on_skip(seg, load.error)
+        if load.fatal:
+            return None
+        seg = load.next_segment()
+    return seg
 
 
 class ScenarioTracker:

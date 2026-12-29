@@ -13,6 +13,24 @@ from .util import fmt_duration, fmt_hm, fmt_hours, num
 
 esc = html.escape
 
+
+def _skipped_brief(skipped: Sequence[Dict[str, Any]]) -> str:
+    """把跳过的场景段汇总成一行：场景（原因）× N。"""
+    counts: Dict[Tuple[str, str], int] = {}
+    order: List[Tuple[str, str]] = []
+    for s in skipped:
+        key = (str(s.get("label") or s.get("key") or "—"), str(s.get("reason") or ""))
+        if key not in counts:
+            counts[key] = 0
+            order.append(key)
+        counts[key] += 1
+    parts = []
+    for label, reason in order:
+        n = counts[(label, reason)]
+        times = f" × {n}" if n > 1 else ""
+        parts.append(f"{label}{times}（{reason}）" if reason else f"{label}{times}")
+    return "；".join(parts)
+
 # --------------------------------------------------------------------------
 # SVG 图表基础
 # --------------------------------------------------------------------------
@@ -406,11 +424,16 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
 
     # ------------------------------------------------------------ 说明区
     notes: List[str] = []
+    sim_meta = meta.get("sim") or {}
+    skipped = sim_meta.get("skipped") or []
     if simulated:
         notes.append("本报告由虚拟电池（模拟数据）生成：电量与功率为模型模拟值，不代表任何真实设备的电池表现。")
     if is_real:
         notes.append("本报告使用真实应用负载（浏览器视频 / 浏览器 / Office / 网络流量）：结果受软件版本、系统环境与网络状况影响，"
                      "不同负载场景 / 版本之间的结果不完全可比。")
+    if skipped:
+        notes.append("本次测试跳过了本机不可用的真实场景：" + _skipped_brief(skipped)
+                     + "。跳过的场景未施加负载、未占用时长，也不计入场景统计。")
     if meta.get("low_batt_stop") is False:
         notes.append("本次测试未启用低电量自动停止：测试持续到手动停止 / 电量耗尽 / 最长时长。")
     notes.extend(summary.get("notes") or [])
@@ -427,7 +450,6 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
     # ------------------------------------------------------------ 场景统计
     scen_html = ""
     scen_list = summary.get("scenarios") or []
-    sim_meta = meta.get("sim") or {}
     if scen_list:
         rows_sim = "".join(
             f'<tr><td>{esc(str(s.get("label") or s.get("key") or "—"))}</td>'
@@ -441,10 +463,17 @@ def render_report(summary: Dict[str, Any], meta: Dict[str, Any],
         if sim_meta.get("rounds"):
             sim_hint = f'共 {int(sim_meta["rounds"])} 轮 · {sim_hint}'
         scen_title = "真实场景统计" if sim_meta.get("mode") == "real" else "场景统计"
+        skip_html = ""
+        if skipped:
+            skip_html = (
+                '<p class="hint" style="color:#b45309">已跳过本机不可用场景：'
+                f'{esc(_skipped_brief(skipped))}（未施加负载、未计入统计）</p>'
+            )
         scen_html = (
             '<section class="card">'
             f'<h2>{scen_title} <span>按场景累计</span></h2>'
             f'<p class="hint">{esc(sim_hint)}</p>'
+            f'{skip_html}'
             '<table class="simtbl"><thead><tr><th>场景</th><th>段数</th><th>累计时长</th>'
             '<th>平均功率</th><th>电量消耗</th></tr></thead>'
             f'<tbody>{rows_sim}</tbody></table>'

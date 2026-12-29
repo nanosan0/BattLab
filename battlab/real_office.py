@@ -14,8 +14,14 @@
 视频 / 网络等其他真实负载）时才统一关闭所有 Office 文档与进程。
 
 检测到已装 Office 才启用；某个应用启动失败或不可用会自动跳过，全部不可用时
-error 记录原因（上层据此终止测试并提示）。停止时关闭文档、退出应用；若进程仍残留，
+error 记录原因（上层据此跳过该场景或终止测试并提示）。停止时关闭文档、退出应用；若进程仍残留，
 按启动前后 PID 差集找到的进程号强制结束，保证不留下 Office 进程。
+
+Office 兼容性说明：
+  * 通过 COM ProgID（PowerPoint.Application / Excel.Application / Word.Application）
+    注册信息 + 可执行文件路径双重探测，兼容 Click-to-Run / 应用商店安装；
+  * 首次启动 Office 可能较慢（冷启动、首次运行对话框、杀毒扫描），启动等待默认 60 秒；
+  * 失败原因会附带常见 COM 错误码的中文说明，便于定位（未激活 / 未注册 / 拒绝访问等）。
 """
 from __future__ import annotations
 
@@ -35,6 +41,55 @@ from .real_common import BaseRealLoad, kill_name_tree
 APP_ORDER = ["ppt", "excel", "word"]
 APP_LABELS = {"ppt": "PowerPoint 放映", "excel": "Excel 编辑重算", "word": "Word 输入编辑"}
 _EXE_NAMES = {"ppt": "POWERPNT.EXE", "excel": "EXCEL.EXE", "word": "WINWORD.EXE"}
+_PROG_IDS = {"ppt": "PowerPoint.Application", "excel": "Excel.Application", "word": "Word.Application"}
+
+# 常见 Office COM 启动失败错误码 → 可读说明
+_COM_HINTS = {
+    -2147221005: "Office COM 类未注册（未安装 / 未激活 / 非桌面版 Office）",
+    -2147221164: "Office COM 类未注册（未安装 / 未激活 / 非桌面版 Office）",
+    -2147024891: "拒绝访问（可能被安全软件或权限限制拦截）",
+    -2147023174: "RPC 服务器不可用（Office 启动失败或意外退出）",
+    -2146959355: "Office 启动失败（服务器执行失败，可能未激活或被首次运行对话框阻塞）",
+    -2147417848: "Office 启动失败（远程过程调用失败）",
+}
+
+
+def _com_err_text(exc: BaseException) -> str:
+    """把 COM 异常转成带中文提示的文本。"""
+    text = str(exc) or type(exc).__name__
+    code: Optional[int] = None
+    try:
+        code = int(getattr(exc, "hresult", 0)) or None
+    except Exception:
+        code = None
+    if code is None:
+        try:
+            code = int(exc.args[0]) if exc.args else None
+        except Exception:
+            code = None
+    hint = _COM_HINTS.get(code) if code is not None else None
+    return f"{hint}（{text}）" if hint else text
+
+
+def _com_registered(prog_id: str) -> bool:
+    """检查 COM ProgID 是否已注册（HKCR\\<ProgID>\\CLSID）。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\CLSID"):
+            return True
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def _pywin32_ok() -> bool:
+    try:
+        import win32com.client  # noqa: F401
+        import pythoncom  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 def _find_exe(key: str) -> Optional[Path]:
@@ -73,13 +128,26 @@ def _find_exe(key: str) -> Optional[Path]:
 
 
 def detect_apps() -> List[str]:
-    """返回本机可用的 Office 应用 key 列表（按 ppt → excel → word 顺序）。"""
-    try:
-        import win32com.client  # noqa: F401
-        import pythoncom  # noqa: F401
-    except Exception:
+    """返回本机可用的 Office 应用 key 列表（按 ppt → excel → word 顺序）。
+
+    优先看 COM ProgID 注册信息（兼容 Click-to-Run / 应用商店安装），
+    同时保留可执行文件路径探测作为兜底。
+    """
+    if not _pywin32_ok():
         return []
-    return [k for k in APP_ORDER if _find_exe(k) is not None]
+    out: List[str] = []
+    for k in APP_ORDER:
+        if _com_registered(_PROG_IDS[k]):
+            out.append(k)
+            continue
+        if _find_exe(k) is not None:
+            out.append(k)
+    return out
+
+
+def _registered_apps(apps: List[str]) -> List[str]:
+    """从候选应用里筛出 COM 已注册的（真正可自动化的）。"""
+    return [a for a in apps if _com_registered(_PROG_IDS[a])]
 
 
 def _list_pids(exe_name: str) -> set:
@@ -130,10 +198,12 @@ class OfficeLoad(BaseRealLoad):
     label = "真实 Office 自动化"
     desc = "PowerPoint 放映 / Excel 编辑重算 / Word 输入编辑（本机 Office COM 自动化）"
 
-    def __init__(self, apps: Optional[List[str]] = None, switch_seconds: float = 120.0) -> None:
+    def __init__(self, apps: Optional[List[str]] = None, switch_seconds: float = 120.0,
+                 startup_timeout: float = 60.0) -> None:
         super().__init__()
         self.requested_apps = list(apps) if apps else None
         self.switch_seconds = max(4.0, float(switch_seconds))
+        self.startup_timeout = max(3.0, float(startup_timeout))
         self.current_app: Optional[str] = None
         self.stage: str = ""
         self.switches: int = 0
@@ -146,10 +216,16 @@ class OfficeLoad(BaseRealLoad):
     # ---- 可用性 ----
     @classmethod
     def available(cls):
+        if not _pywin32_ok():
+            return False, "缺少 pywin32（无法驱动 Office COM 自动化）"
         apps = detect_apps()
         if not apps:
-            return False, "未检测到已安装的 Microsoft Office（PowerPoint / Excel / Word）或缺少 pywin32"
-        return True, "、".join(APP_LABELS[a] for a in apps)
+            return False, "未检测到已安装的 Microsoft Office（PowerPoint / Excel / Word）"
+        reg = _registered_apps(apps)
+        if not reg:
+            return False, ("已找到 Office 程序但 COM 自动化未注册（可能未激活 / 未完成首次启动 / "
+                           "为应用商店版或 WPS 替代），可尝试手动打开一次 Office 后再试")
+        return True, "、".join(APP_LABELS[a] for a in reg)
 
     @property
     def detail(self) -> str:
@@ -164,12 +240,20 @@ class OfficeLoad(BaseRealLoad):
     # ---- 启停 ----
     def start(self) -> "OfficeLoad":
         apps = detect_apps()
-        if self.requested_apps:
-            wanted = [a for a in self.requested_apps if a in apps]
-        else:
-            wanted = apps
-        if not wanted:
+        reg = _registered_apps(apps)
+        if not apps:
             self.error = "未检测到已安装的 Microsoft Office（PowerPoint / Excel / Word）或缺少 pywin32"
+            return self
+        if not reg:
+            self.error = ("已找到 Office 程序但 COM 自动化未注册（可能未激活 / 未完成首次启动 / "
+                          "为应用商店版或 WPS 替代）：" + "、".join(APP_LABELS[a] for a in apps))
+            return self
+        if self.requested_apps:
+            wanted = [a for a in self.requested_apps if a in reg]
+        else:
+            wanted = reg
+        if not wanted:
+            self.error = "未检测到可用的 Microsoft Office 应用（PowerPoint / Excel / Word）"
             return self
         self._apps = wanted
         self.error = None
@@ -180,8 +264,8 @@ class OfficeLoad(BaseRealLoad):
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="battlab-real-office", daemon=True)
         self._thread.start()
-        # 等待第一个应用进入实际负载（最多 18 秒）
-        deadline = time.time() + 18.0
+        # 等待第一个应用进入实际负载（首次冷启动可能较慢，默认最多 60 秒）
+        deadline = time.time() + self.startup_timeout
         while time.time() < deadline and self.error is None:
             if self.stage and "…" not in self.stage and "正在启动" not in self.stage:
                 break
@@ -189,7 +273,10 @@ class OfficeLoad(BaseRealLoad):
                 break
             time.sleep(0.15)
         if self.error is None and (not self.stage or "…" in self.stage or "正在启动" in self.stage):
-            self.error = "Office 在 18 秒内未完成启动"
+            detail = f"（当前阶段：{self.stage or '未知'}）"
+            if self._last_error:
+                detail += f"；{self._last_error}"
+            self.error = f"Office 在 {self.startup_timeout:g} 秒内未完成启动{detail}"
         if self.error:
             self.stop()
         return self
@@ -245,6 +332,7 @@ class OfficeLoad(BaseRealLoad):
                 idx += 1
                 deadline = time.time() + self.switch_seconds
                 self.current_app = app_key
+                self.stage = f"正在准备 {APP_LABELS[app_key]}…"
                 ok = False
                 try:
                     # 首次使用该应用时启动并创建文档；之后复用已有实例
@@ -252,7 +340,8 @@ class OfficeLoad(BaseRealLoad):
                     ok = True
                     consecutive_fail = 0
                 except Exception as exc:  # noqa: BLE001
-                    self._last_error = f"{APP_LABELS[app_key]}：{exc}"
+                    self._last_error = f"{APP_LABELS[app_key]}：{_com_err_text(exc)}"
+                    self.stage = ""
                 if self._stop.is_set():
                     break
                 if ok:
@@ -289,7 +378,10 @@ class OfficeLoad(BaseRealLoad):
     def _dispatch(self, prog_id: str, exe_name: str):
         import win32com.client
         before = _list_pids(exe_name)
-        app = win32com.client.DispatchEx(prog_id)
+        try:
+            app = win32com.client.DispatchEx(prog_id)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(_com_err_text(exc)) from exc
         new_pids = _list_pids(exe_name) - before
         self._pid = min(new_pids) if new_pids else None
         return app
@@ -301,7 +393,10 @@ class OfficeLoad(BaseRealLoad):
             # 首次：启动应用 + 生成演示文稿
             app = self._dispatch("PowerPoint.Application", "POWERPNT.EXE")
             pid = self._pid
-            app.Visible = True
+            try:
+                app.Visible = True
+            except Exception:
+                pass
             self.stage = "生成演示文稿…"
             pres = app.Presentations.Add()
             n_slides = 6

@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 10, 0, 0),
-    prodvers=(1, 10, 0, 0),
+    filevers=(1, 11, 0, 0),
+    prodvers=(1, 11, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', 'BattLab'),
         StringStruct('FileDescription', '笔记本续航仿真测试'),
-        StringStruct('FileVersion', '1.10.0'),
+        StringStruct('FileVersion', '1.11.0'),
         StringStruct('InternalName', 'battlab'),
         StringStruct('LegalCopyright', 'MIT License'),
         StringStruct('OriginalFilename', 'battlab.exe'),
         StringStruct('ProductName', '笔记本续航仿真测试'),
-        StringStruct('ProductVersion', '1.10.0')])
+        StringStruct('ProductVersion', '1.11.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

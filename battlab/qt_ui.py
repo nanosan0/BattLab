@@ -59,7 +59,7 @@ PROFILES = [
     ("real", "真实应用 · 混合日常（Office / 浏览器 / 视频 / 网络）"),
 ]
 PROFILE_DESC = {
-    "real": "真实混合场景（按轮次切换，任一项不可用时测试终止并提示）：办公（Office 自动化）→ 网页（自定义网址）→ "
+    "real": "真实混合场景（按轮次切换，某段不可用时自动跳过并继续）：办公（Office 自动化）→ 网页（自定义网址）→ "
             "视频（自定义视频）→ 网络（真实流量）。",
     "real_video": f"{REAL_INFO['video']['desc']}。{REAL_INFO['video']['hint']}。",
     "real_web": f"{REAL_INFO['web']['desc']}。{REAL_INFO['web']['hint']}。",

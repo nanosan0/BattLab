@@ -29,7 +29,7 @@ from .real import (
 from .scenario import (
     DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES_MAP,
     RealScenarioLoad, ScenarioTracker,
-    real_scenario_brief, real_segment_line,
+    advance_available, real_scenario_brief, real_segment_line,
 )
 from .monitor import (
     BrightnessLock, KeepAwake, Recorder, host_summary, load_meta, save_summary,
@@ -467,12 +467,22 @@ def cmd_test(args: argparse.Namespace) -> int:
             meta["real_active"] = bool(getattr(load, "active", False))
             write_meta(run_dir, meta)
             if real_mixed:
-                print(f"  初始场景   {real_segment_line(load.current, load.round, load.index + 1, len(load.segments))}")
-            if load.error:
+                def _cli_skip(s: Dict[str, Any], why: str) -> None:
+                    print(f"  ! 场景不可用，已跳过：{s['label']} — {why}")
+                seg0 = advance_available(load, _cli_skip)
+                if seg0 is None:
+                    print(f"  ! 真实负载不可用：{load.error}")
+                    print("  测试终止：请检查对应环境（Office / Edge / 网络 / 视频资源），或改用其它场景。")
+                    return 2
+                meta["real_active"] = bool(getattr(load, "active", False))
+                print(f"  初始场景   {real_segment_line(seg0, load.round, load.index + 1, len(load.segments))}")
+                print(f"  真实负载   {load.detail}")
+            elif load.error:
                 print(f"  ! 真实负载不可用：{load.error}")
                 print("  测试终止：请检查对应环境（Office / Edge / 网络 / 视频资源），或改用其它场景。")
                 return 2
-            print(f"  真实负载   {load.detail}")
+            else:
+                print(f"  真实负载   {load.detail}")
             try:
                 t0_ts: Optional[float] = None
                 seg = load.current if tracked else None
@@ -496,16 +506,17 @@ def cmd_test(args: argparse.Namespace) -> int:
                         seg_elapsed = max(0.0, sample_ts - seg_t0)
                         if seg_elapsed >= float(seg["seconds"]):
                             tracker.end_segment(sample_ts)
-                            seg = load.next_segment()
-                            seg_t0 = sample_ts
-                            tracker.begin(load.round, load.index + 1, len(load.segments), seg, sample_ts, elapsed)
                             if tty and dirty:
                                 sys.stdout.write("\n")
                                 dirty = False
-                            print("  " + real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
-                            if load.error:
+                            load.next_segment()
+                            seg = advance_available(load, _cli_skip)
+                            if seg is None:
                                 status, stop_reason = "aborted", f"真实负载不可用：{load.error}"
                                 break
+                            seg_t0 = sample_ts
+                            tracker.begin(load.round, load.index + 1, len(load.segments), seg, sample_ts, elapsed)
+                            print("  " + real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
                             print(f"  真实负载   {load.detail}")
 
                     # ---- 终止判断 ----
@@ -553,6 +564,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         tracker.end_segment(last_ts if last_ts is not None else time.time())
         meta["sim"]["rounds"] = load.round
         meta["sim"]["segments"] = len(tracker.records)
+        meta["sim"]["skipped"] = list(getattr(load, "skipped", []))
         scen_stats = tracker.stats()
     if real_single:
         if isinstance(meta.get("real"), dict):

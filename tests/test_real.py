@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from battlab import cli, gui
+from battlab import real_office as office_mod
 from battlab import scenario as scenario_mod
 from battlab.readings import Reading
 from battlab.real import REAL_INFO, REAL_KINDS, REAL_PROFILES, make_real_load, probe_real
@@ -27,7 +28,7 @@ from battlab.real_net import NetworkLoad
 from battlab.real_office import OfficeLoad
 from battlab.real_web import BrowserLoad, BrowserVideoLoad
 from battlab.scenario import (
-    RealScenarioLoad, real_scenario_brief, real_segment_line, real_segments,
+    RealScenarioLoad, advance_available, real_scenario_brief, real_segment_line, real_segments,
 )
 
 # 单元测试不真正调用 WMI / PowerShell 改屏幕亮度
@@ -204,7 +205,121 @@ class TestRealScenarioLoad(unittest.TestCase):
             self.assertEqual(load.segment_mode, "unavailable")
             self.assertIn("未找到 Microsoft Edge", load.error)
             self.assertFalse(load.active)
+            self.assertFalse(load.fatal)          # 仅一段不可用：跳过该段，不终止整测
+            self.assertEqual(len(load.skipped), 1)
+            self.assertEqual(load.skipped[0]["key"], "web")
             load.stop()
+
+    def test_advance_available_skips_unavailable_segment(self):
+        def factory(kind, **kw):
+            if kind == "office":
+                return FakeRealLoad(kind, error="未检测到 Microsoft Office")
+            return FakeRealLoad(kind)
+
+        skipped = []
+        with mock.patch.object(scenario_mod, "make_real_load", factory):
+            load = RealScenarioLoad(0.1)
+            load.start()
+            self.assertTrue(load.error)
+            self.assertFalse(load.fatal)
+            seg = advance_available(load, lambda s, why: skipped.append((s["key"], why)))
+            self.assertEqual(seg["key"], "web")
+            self.assertIsNone(load.error)
+            self.assertEqual(load.segment_mode, "real")
+            self.assertEqual(load.round, 1)
+            self.assertEqual(load.index, 1)
+            self.assertEqual([k for k, _ in skipped], ["office"])
+            self.assertIn("Office", skipped[0][1])
+            self.assertEqual(len(load.skipped), 1)
+            self.assertTrue(load.active)
+            load.stop()
+
+    def test_all_unavailable_sets_fatal(self):
+        def bad_factory(kind, **kw):
+            return FakeRealLoad(kind, error=f"{kind} 不可用")
+
+        skipped = []
+        with mock.patch.object(scenario_mod, "make_real_load", bad_factory):
+            load = RealScenarioLoad(0.1)
+            load.start()
+            seg = advance_available(load, lambda s, why: skipped.append((s["key"], why)))
+            self.assertIsNone(seg)
+            self.assertTrue(load.fatal)
+            self.assertIn("所有真实场景均不可用", load.error)
+            self.assertEqual([k for k, _ in skipped], ["office", "web", "video", "chat"])
+            self.assertEqual(len(load.skipped), 4)
+            load.stop()
+
+    def test_failure_streak_resets_after_success(self):
+        def factory(kind, **kw):
+            if kind == "office":
+                return FakeRealLoad(kind, error="Office 未安装")
+            return FakeRealLoad(kind)
+
+        with mock.patch.object(scenario_mod, "make_real_load", factory):
+            load = RealScenarioLoad(0.1)
+            load.start()
+            seg = advance_available(load)
+            self.assertEqual(seg["key"], "web")
+            # 后续 web → video → chat → office 循环：office 每次都失败，但每次都有成功段，不会 fatal
+            for _ in range(5):
+                load.next_segment()
+                seg = advance_available(load)
+                self.assertIsNotNone(seg)
+                self.assertFalse(load.fatal)
+            self.assertGreaterEqual(len(load.skipped), 2)
+            load.stop()
+
+
+class TestOfficeLoad(unittest.TestCase):
+    def test_no_office_reports_clear_error(self):
+        with mock.patch.object(office_mod, "detect_apps", lambda: []):
+            load = OfficeLoad()
+            load.start()
+            self.assertIn("未检测到", load.error)
+            self.assertFalse(load.active)
+            self.assertEqual(load._apps, [])
+
+    def test_unregistered_com_reports_clear_error(self):
+        with mock.patch.object(office_mod, "detect_apps", lambda: ["ppt", "excel"]), \
+                mock.patch.object(office_mod, "_registered_apps", lambda apps: []):
+            load = OfficeLoad()
+            load.start()
+            self.assertIn("COM 自动化未注册", load.error)
+            self.assertFalse(load.active)
+
+    def test_available_reports_unregistered(self):
+        with mock.patch.object(office_mod, "_pywin32_ok", lambda: True), \
+                mock.patch.object(office_mod, "detect_apps", lambda: ["ppt"]), \
+                mock.patch.object(office_mod, "_registered_apps", lambda apps: []):
+            ok, why = OfficeLoad.available()
+            self.assertFalse(ok)
+            self.assertIn("COM 自动化未注册", why)
+
+    def test_start_timeout_includes_stage_and_last_error(self):
+        def fake_run(self):
+            self.stage = f"正在准备 {office_mod.APP_LABELS['ppt']}…"
+            time.sleep(0.8)
+
+        with mock.patch.object(office_mod, "detect_apps", lambda: ["ppt"]), \
+                mock.patch.object(office_mod, "_registered_apps", lambda apps: ["ppt"]), \
+                mock.patch.object(OfficeLoad, "_run", fake_run):
+            load = OfficeLoad(startup_timeout=0.25)
+            t0 = time.time()
+            load.start()
+            self.assertIn("未完成启动", load.error)
+            self.assertIn("正在准备", load.error)
+            self.assertLess(time.time() - t0, 2.5)
+            self.assertIsNone(load._thread)
+
+    def test_com_err_text_maps_common_hresult(self):
+        class ComErr(Exception):
+            hresult = -2147221005
+
+        text = office_mod._com_err_text(ComErr("无效的类字符串"))
+        self.assertIn("COM 类未注册", text)
+        self.assertIn("无效的类字符串", text)
+        self.assertEqual(office_mod._com_err_text(RuntimeError("普通错误")), "普通错误")
 
 
 class _NetHandler(BaseHTTPRequestHandler):
@@ -441,6 +556,42 @@ class TestGuiRealFlow(unittest.TestCase):
                 self.assertIn("Office 未安装", res["stop_reason"])
                 self.assertTrue(any("真实负载不可用" in ln for ln in api.test["log"]))
 
+    def test_real_mixed_skips_unavailable_segment_and_continues(self):
+        from tests.test_gui import FakeProvider
+
+        def factory(kind, **kw):
+            if kind == "office":
+                return FakeRealLoad(kind, error="未检测到 Microsoft Office")
+            return FakeRealLoad(kind)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gui, "RUNS_DIR", Path(tmp)), \
+                    mock.patch.object(scenario_mod, "make_real_load", factory):
+                api = _mk_api(FakeProvider(start=100.0, step=2.0))
+                r = api.test_start({"profile": "real",
+                                    "seg_minutes": {"office": 0.02, "web": 0.02, "video": 0.02, "chat": 0.02},
+                                    "interval": 0.2, "stop_at": 90, "name": "跳过不可用场景"})
+                self.assertTrue(r["ok"], r)
+                api.test["thread"].join(timeout=25)
+                res = api.test["result"]
+                self.assertEqual(api.test["status"], "done")
+                self.assertEqual(res["stop_status"], "completed")
+                log = "\n".join(api.test["log"])
+                self.assertIn("场景不可用，已跳过", log)
+                self.assertIn("办公生产力", log)
+                rd = Path(tmp) / res["run_id"]
+                meta = json.loads((rd / "meta.json").read_text(encoding="utf-8"))
+                self.assertTrue(meta["sim"]["skipped"])
+                self.assertEqual(meta["sim"]["skipped"][0]["key"], "office")
+                self.assertIn("Office", meta["sim"]["skipped"][0]["reason"])
+                summary = json.loads((rd / "summary.json").read_text(encoding="utf-8"))
+                keys = [s["key"] for s in summary["scenarios"]]
+                self.assertNotIn("office", keys)
+                self.assertIn("web", keys)
+                html = (rd / "report.html").read_text(encoding="utf-8")
+                self.assertIn("已跳过本机不可用场景", html)
+                self.assertIn("办公生产力", html)
+
 
 class TestCliReal(unittest.TestCase):
     @staticmethod
@@ -517,6 +668,29 @@ class TestCliReal(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("真实负载不可用", out)
         self.assertIn("Office 未安装", out)
+
+    def test_real_mixed_cli_skips_unavailable_segment(self):
+        from tests.test_cli import FakeProvider
+
+        def factory(kind, **kw):
+            if kind == "office":
+                return FakeRealLoad(kind, error="未检测到 Microsoft Office")
+            return FakeRealLoad(kind)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (mock.patch.object(cli, "create_provider", lambda: FakeProvider(step=0.5)),
+                  mock.patch.object(scenario_mod, "make_real_load", factory)):
+                code, out = self._run(["test", "--profile", "real", "--round-minutes", "0.02",
+                                       "-i", "0.1", "--stop-at", "90", "--out", tmp])
+            self.assertEqual(code, 0, out[-800:])
+            self.assertIn("场景不可用，已跳过", out)
+            self.assertIn("办公生产力", out)
+            d = sorted(Path(tmp).iterdir())[0]
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["sim"]["skipped"])
+            self.assertEqual(meta["sim"]["skipped"][0]["key"], "office")
+            html = (d / "report.html").read_text(encoding="utf-8")
+            self.assertIn("已跳过本机不可用场景", html)
 
 
 if __name__ == "__main__":

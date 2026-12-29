@@ -37,7 +37,8 @@ from .real_web import DEFAULT_HOME_URL as DEFAULT_WEB_URL
 from .real_web import DEFAULT_VIDEO_URL
 from .scenario import (
     DEFAULT_ROUND_MINUTES, DEFAULT_SEGMENT_MINUTES, DEFAULT_SEGMENT_MINUTES_MAP, REAL_SEGMENT_KEYS,
-    RealScenarioLoad, ScenarioTracker, real_scenario_brief, real_segments, real_segment_line,
+    RealScenarioLoad, ScenarioTracker, advance_available, real_scenario_brief, real_segments,
+    real_segment_line,
 )
 from .util import fmt_duration
 
@@ -676,7 +677,7 @@ class GuiApi:
             if tracked and tracker is not None:
                 tracker.csv_path = run_dir / "rounds.csv"
                 self._log(f"真实应用混合场景：{real_scenario_brief(cfg['round_minutes'], cfg.get('seg_minutes'))}")
-                self._log("按轮次切换真实负载（Office / 浏览器 / 视频 / 网络流量），任一段不可用时测试终止并提示")
+                self._log("按轮次切换真实负载（Office / 浏览器 / 视频 / 网络流量），某段不可用时自动跳过并继续")
             if virtual:
                 self._log(
                     "已跳过电池检测：使用虚拟电池（模拟数据，按真实时间放电），"
@@ -715,9 +716,14 @@ class GuiApi:
                 meta["real_active"] = bool(getattr(load, "active", False))
                 write_meta(run_dir, meta)
                 if real_mixed:
-                    seg = load.current
+                    def _log_skip(s: Dict[str, Any], why: str) -> None:
+                        self._log(f"! 场景不可用，已跳过：{s['label']} — {why}")
+                    seg = advance_available(load, _log_skip)
+                    if seg is None:
+                        raise RuntimeError(f"真实负载不可用：{load.error}")
+                    meta["real_active"] = bool(getattr(load, "active", False))
                     self._log(real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
-                if load.error:
+                elif load.error:
                     raise RuntimeError(f"真实负载不可用：{load.error}")
                 self._log(f"真实负载：{load.detail}")
                 try:
@@ -761,13 +767,14 @@ class GuiApi:
                             seg_elapsed = max(0.0, sample_ts - seg_t0)
                             if seg_elapsed >= float(seg["seconds"]):
                                 tracker.end_segment(sample_ts)
-                                seg = load.next_segment()
+                                load.next_segment()
+                                seg = advance_available(load, _log_skip)
+                                if seg is None:
+                                    raise RuntimeError(f"真实负载不可用：{load.error}")
                                 seg_t0 = sample_ts
                                 tracker.begin(load.round, load.index + 1, len(load.segments), seg, sample_ts, elapsed)
                                 seg_elapsed = 0.0
                                 self._log(real_segment_line(seg, load.round, load.index + 1, len(load.segments)))
-                                if load.error:
-                                    raise RuntimeError(f"真实负载不可用：{load.error}")
                                 self._log(f"真实负载：{load.detail}")
                             with self.lock:
                                 entry: Dict[str, Any] = {
@@ -822,6 +829,7 @@ class GuiApi:
                 tracker.end_segment(last_ts_clock if last_ts_clock is not None else time.time())
                 meta["sim"]["rounds"] = load.round
                 meta["sim"]["segments"] = len(tracker.records)
+                meta["sim"]["skipped"] = list(getattr(load, "skipped", []))
                 scen_stats = tracker.stats()
             if real_single:
                 if isinstance(meta.get("real"), dict):
